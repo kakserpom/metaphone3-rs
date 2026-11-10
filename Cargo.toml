@@ -1,6 +1,6 @@
 [package]
 name = "metaphone3"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Metaphone3 phonetic algorithm"
@@ -13,9 +13,9 @@ categories = ["algorithms", "text-processing"]
 exclude = ["testdata/", "**/.DS_Store"]
 
 [dependencies]
-smartstring = "1.0.1"
+smartstring = "2"
 [dev-dependencies]
-csv = "1.4.0"
+csv = "1.4"
 
 [profile.release]
 lto = true

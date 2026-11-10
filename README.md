@@ -24,7 +24,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-metaphone3 = "0.1.1"
+metaphone3 = "0.2"
 ```
 
 ## Usage
