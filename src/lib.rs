@@ -360,10 +360,7 @@ impl Metaphone3 {
     }
 
     fn encode_silent_c_at_beginning(&mut self) -> bool {
-        if self.idx == 0 && self.string_at(0, pats!["CT", "CN"]) {
-            return true;
-        }
-        false
+        self.idx == 0 && self.string_at(0, pats!["CT", "CN"])
     }
 
     //Encodes exceptions where "-CA-" should encode to S
@@ -837,11 +834,7 @@ impl Metaphone3 {
 
     fn encode_british_silent_ce(&mut self) -> bool {
         // english place names like e.g.'gloucester' pronounced glo-ster
-        if self.string_at_end(1, pats!["ESTER"]) || self.string_at(1, pats!["ESTERSHIRE"]) {
-            return true;
-        }
-
-        false
+        self.string_at_end(1, pats!["ESTER"]) || self.string_at(1, pats!["ESTERSHIRE"])
     }
 
     fn encode_ce(&mut self) -> bool {
@@ -929,13 +922,8 @@ impl Metaphone3 {
     }
 
     fn encode_silent_c(&mut self) -> bool {
-        if self.string_at(1, pats!["T", "S"])
+        self.string_at(1, pats!["T", "S"])
             && self.string_start(pats!["INDICT", "TUCSON", "CONNECTICUT"])
-        {
-            return true;
-        }
-
-        false
     }
 
     // Encodes slavic spellings or transliterations
@@ -1644,16 +1632,11 @@ impl Metaphone3 {
 
     fn internal_hard_g(&self) -> bool {
         // if not "-GE" at end
-        if !(self.idx + 1 == self.last_idx && self.char_next_is('E'))
+        !(self.idx + 1 == self.last_idx && self.char_next_is('E'))
             && (self.internal_hard_ng()
                 || self.internal_hard_gen_gin_get_git()
                 || self.internal_hard_g_open_syllable()
                 || self.internal_hard_g_other())
-        {
-            return true;
-        }
-
-        false
     }
 
     fn internal_hard_ng(&self) -> bool {
@@ -1677,7 +1660,7 @@ impl Metaphone3 {
     }
 
     fn internal_hard_gen_gin_get_git(&self) -> bool {
-        if (self.string_at(
+        (self.string_at(
             -3,
             pats![
                 "FORGET", "TARGET", "MARGIT", "MARGET", "TURGEN", "BERGEN", "MORGEN", "JORGEN",
@@ -1699,10 +1682,6 @@ impl Metaphone3 {
                     "WEGEN", "WAGEN",
                 ],
             ) && !self.string_at(-5, pats!["OSPHAGEN"]))
-        {
-            return true;
-        }
-        false
     }
 
     fn internal_hard_g_open_syllable(&self) -> bool {
@@ -2017,8 +1996,7 @@ impl Metaphone3 {
         }
 
         // e.g. "stijl", "sejm"
-        if (self.string_at(1, pats!["L", "T", "K", "S", "N", "M"])
-            && !self.string_at(2, pats!["A"]))
+        (self.string_at(1, pats!["L", "T", "K", "S", "N", "M"]) && !self.string_at(2, pats!["A"]))
             || self.string_start(pats![
                 "FJ",
                 "WOJ",
@@ -2030,10 +2008,6 @@ impl Metaphone3 {
             ])
             || self.string_at(0, pats!["JAVIK", "JEVIC"])
             || self.string_exact(pats!["SONJA", "TANJA", "TONJA"])
-        {
-            return true;
-        }
-        false
     }
 
     fn names_beginning_with_j_that_get_alt_y(&self) -> bool {
@@ -2423,10 +2397,7 @@ impl Metaphone3 {
 
     fn encode_french_euil(&mut self) -> bool {
         // e.g. "auteuil"
-        if self.string_at_end(-3, pats!["EUIL"]) {
-            return true;
-        }
-        false
+        self.string_at_end(-3, pats!["EUIL"])
     }
 
     fn encode_french_oulx(&mut self) -> bool {
@@ -2463,7 +2434,7 @@ impl Metaphone3 {
     }
 
     fn encode_silent_l_in_lk_lv(&mut self) -> bool {
-        if (self.string_at(
+        (self.string_at(
             -2,
             pats![
                 "WALK", "YOLK", "FOLK", "HALF", "TALK", "CALF", "BALK", "CALK",
@@ -2478,11 +2449,6 @@ impl Metaphone3 {
             && !self.string_at(-5, pats!["GONSALVES", "GONCALVES"])
             && !self.string_at(-2, pats!["BALKAN", "TALKAL"])
             && !self.string_at(-3, pats!["PAULK", "CHALF"])
-        {
-            return true;
-        }
-
-        false
     }
 
     fn encode_silent_l_in_ould(&mut self) -> bool {
@@ -3192,7 +3158,7 @@ impl Metaphone3 {
             return true;
         }
 
-        if self.idx == self.last_idx
+        self.idx == self.last_idx
             && ((self.string_start(pats![
                 "YVES",
                 "ARKANSAS",
@@ -3214,10 +3180,6 @@ impl Metaphone3 {
                 ]))
                 || (self.string_at(-2, pats!["AI", "OI", "UI"])
                     && !self.string_start(pats!["LOIS", "LUIS"])))
-        {
-            return true;
-        }
-        false
     }
 
     fn encode_silent_french_s_internal(&mut self) -> bool {
@@ -4580,13 +4542,7 @@ impl Metaphone3 {
     //Encode cases where americans recognize "-EZ" as part of a french word where Z
     //not pronounced
     fn encode_french_ez(&mut self) -> bool {
-        if (self.idx == 3 && self.string_at(-3, pats!["CHEZ"]))
-            || self.string_at(-5, pats!["RENDEZ"])
-        {
-            return true;
-        }
-
-        false
+        (self.idx == 3 && self.string_at(-3, pats!["CHEZ"])) || self.string_at(-5, pats!["RENDEZ"])
     }
 
     //Encode cases where "-Z-" is in a german word where Z => TS in german
@@ -4711,15 +4667,10 @@ impl Metaphone3 {
 
     fn encode_o_silent(&mut self) -> bool {
         // if "iron" at beginning or end of word and not "irony"
-        if self.char_at(0, 'O')
+        self.char_at(0, 'O')
             && self.string_at(-2, pats!["IRON"])
             && (self.string_start(pats!["IRON"]) || self.string_at_end(-2, pats!["IRON"]))
             && !self.string_at(-2, pats!["IRONIC"])
-        {
-            return true;
-        }
-
-        false
     }
 
     fn encode_e_silent(&mut self) -> bool {
@@ -4792,7 +4743,7 @@ impl Metaphone3 {
 
     fn encode_silent_internal_e(&mut self) -> bool {
         // 'olesen' but not 'olen'	RAKE BLAKE
-        if (self.string_start(pats!["OLE"]) && self.encode_e_suffix(3))
+        (self.string_start(pats!["OLE"]) && self.encode_e_suffix(3))
             || (self.string_start(pats![
                 "BARE", "FIRE", "FORE", "GATE", "HAGE", "HAVE", "HAZE", "HOLE", "CAPE", "HUSE",
                 "LACE", "LINE", "LIVE", "LOVE", "MORE", "MOSE", "MORE", "NICE", "RAKE", "ROBE",
@@ -4804,11 +4755,6 @@ impl Metaphone3 {
             ]) && self.encode_e_suffix(5))
             || (self.string_start(pats!["BRIDGE", "CHEESE"]) && self.encode_e_suffix(6))
             || (self.string_at(-5, pats!["CHARLES"]))
-        {
-            return true;
-        }
-
-        false
     }
 
     fn encode_e_suffix(&mut self, at: usize) -> bool {
@@ -4849,7 +4795,7 @@ impl Metaphone3 {
     // and the vowel needs to be encoded here
     fn encode_e_pronounced_exceptions(&mut self) -> bool {
         // greek names e.g. "herakles" or hispanic names e.g. "robles", where 'e' is pronounced, other exceptions
-        if (self.idx + 1 == self.last_idx
+        (self.idx + 1 == self.last_idx
             && (self.string_at_end(-3, pats!["OCLES", "ACLES", "AKLES"])
                 || self.string_start(pats![
                     "INES",
@@ -4944,11 +4890,6 @@ impl Metaphone3 {
             || self.string_at(-5, pats!["PROBLEM", "RESPLEN"])
             || self.string_at(-4, pats!["REPLEN"])
             || self.string_at(-3, pats!["SPLE"])
-        {
-            return true;
-        }
-
-        false
     }
 
     // ==============================================================================================
