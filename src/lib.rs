@@ -124,11 +124,58 @@ impl Pat {
     }
 }
 
+/// The values of a rule, with the letters they start and end with: a place in the word with
+/// another letter has none of them, which is told without comparing any.
+struct Pats {
+    vals: &'static [Pat],
+    /// A bit for each first byte of a value (see [`letter_bit`]).
+    firsts: u64,
+    /// A bit for each last byte of a value.
+    lasts: u64,
+}
+
+/// The bit of a byte in [`Pats::firsts`] and [`Pats::lasts`]: by its low six bits, which tell
+/// the letters apart (two bytes may share a bit; the values are then compared).
+#[inline]
+const fn letter_bit(byte: u8) -> u64 {
+    1 << (byte & 63)
+}
+
+impl Pats {
+    const fn new(vals: &'static [Pat]) -> Self {
+        let (mut firsts, mut lasts, mut at) = (0u64, 0u64, 0);
+        while at < vals.len() {
+            let bytes = vals[at].text.as_bytes();
+            assert!(!bytes.is_empty());
+            firsts |= letter_bit(bytes[0]);
+            lasts |= letter_bit(bytes[bytes.len() - 1]);
+            at += 1;
+        }
+        Self {
+            vals,
+            firsts,
+            lasts,
+        }
+    }
+
+    /// Whether a value may start with `byte`.
+    #[inline]
+    fn may_start_with(&self, byte: u8) -> bool {
+        self.firsts & letter_bit(byte) != 0
+    }
+
+    /// Whether a value may end with `byte`.
+    #[inline]
+    fn may_end_with(&self, byte: u8) -> bool {
+        self.lasts & letter_bit(byte) != 0
+    }
+}
+
 /// The values of a rule, made at compile time.
 macro_rules! pats {
     ($($text:literal),+ $(,)?) => {{
-        const PATS: &[Pat] = &[$(Pat::new($text)),+];
-        PATS
+        const PATS: Pats = Pats::new(&[$(Pat::new($text)),+]);
+        &PATS
     }};
 }
 
@@ -3050,29 +3097,37 @@ impl Metaphone3 {
     }
 
     fn encode_s(&mut self) {
-        if self.encode_skj()
-            || self.encode_special_sw()
+        // Each rule is tried only where the letter after the S is one its values have there
+        // (or, for a rule of the whole word, where the word starts as it says): the rules are
+        // the same and in the same order, the ones that could not hold are not gone through.
+        let n = self.next();
+        let first = self.in_buf[0];
+        if (n == b'K' && self.encode_skj())
+            || (n == b'W' && self.encode_special_sw())
             || self.encode_sj()
-            || self.encode_silent_french_s_final()
-            || self.encode_silent_french_s_internal()
-            || self.encode_isl()
-            || self.encode_stl()
-            || self.encode_christmas()
-            || self.encode_sthm()
-            || self.encode_isten()
-            || self.encode_sugar()
-            || self.encode_sh()
-            || self.encode_sch()
-            || self.encode_sur()
-            || self.encode_su()
-            || self.encode_ssio()
-            || self.encode_ss()
-            || self.encode_sia()
-            || self.encode_sio()
-            || self.encode_anglicisations()
-            || self.encode_sc()
-            || self.encode_sei_sui_sier()
-            || self.encode_sea()
+            || (self.idx == self.last_idx && self.encode_silent_french_s_final())
+            || (matches!(
+                n,
+                b'N' | b'C' | b'P' | b'R' | b'J' | b'M' | b'H' | b'L' | b'V' | b'A'
+            ) && self.encode_silent_french_s_internal())
+            || (n == b'L' && self.encode_isl())
+            || (matches!(n, b'T' | b'C') && self.encode_stl())
+            || (n == b'T' && self.encode_christmas())
+            || (n == b'T' && self.encode_sthm())
+            || ((n == b'T' || first == b'C') && self.encode_isten())
+            || (n == b'U' && self.encode_sugar())
+            || (n == b'H' && self.encode_sh())
+            || (n == b'C' && self.encode_sch())
+            || (n == b'U' && self.encode_sur())
+            || (n == b'U' && self.encode_su())
+            || (n == b'S' && self.encode_ssio())
+            || (n == b'S' && self.encode_ss())
+            || (n == b'I' && self.encode_sia())
+            || ((n == b'I' || first == b'S') && self.encode_sio())
+            || (matches!(n, b'M' | b'N' | b'L' | b'Z') && self.encode_anglicisations())
+            || (n == b'C' && self.encode_sc())
+            || (matches!(n, b'E' | b'U' | b'I') && self.encode_sei_sui_sier())
+            || (n == b'E' && self.encode_sea())
         {
             return;
         }
@@ -3611,19 +3666,24 @@ impl Metaphone3 {
     }
 
     fn encode_t(&mut self) {
+        // As in `encode_s`: a rule is tried where the letter after the T (before it, for the
+        // silent French one) is one its values have there.
+        let n = self.next();
+        let p = self.previous();
         if self.encode_t_initial()
-            || self.encode_tch()
-            || self.encode_silent_french_t()
-            || self.encode_tun_tul_tua_tuo()
-            || self.encode_tue_teu_teou_tul_tie()
-            || self.encode_tur_tiu_suffixes()
-            || self.encode_ti()
-            || self.encode_tient()
-            || self.encode_tsch()
-            || self.encode_tzsch()
-            || self.encode_th_pronounced_separately()
-            || self.encode_tth()
-            || self.encode_th()
+            || (n == b'C' && self.encode_tch())
+            || (matches!(p, b'E' | b'U' | b'O' | b'R' | b'A' | b'I')
+                && self.encode_silent_french_t())
+            || (n == b'U' && self.encode_tun_tul_tua_tuo())
+            || (matches!(n, b'U' | b'E' | b'I') && self.encode_tue_teu_teou_tul_tie())
+            || (matches!(n, b'U' | b'I') && self.encode_tur_tiu_suffixes())
+            || (n == b'I' && self.encode_ti())
+            || (n == b'I' && self.encode_tient())
+            || (n == b'S' && self.encode_tsch())
+            || (n == b'Z' && self.encode_tzsch())
+            || (n == b'H' && self.encode_th_pronounced_separately())
+            || (n == b'T' && self.encode_tth())
+            || (n == b'H' && self.encode_th())
         {
             return;
         }
@@ -4942,7 +5002,8 @@ impl Metaphone3 {
 
     /// Returns true if one of the given substrings is located at the
     /// relative offset (relative to current idx) given
-    fn string_at(&self, offset: isize, vals: &[Pat]) -> bool {
+    #[inline(always)]
+    fn string_at(&self, offset: isize, vals: &Pats) -> bool {
         let start = self.idx as isize + offset;
 
         // Basic bounds check
@@ -4950,9 +5011,12 @@ impl Metaphone3 {
             return false;
         }
         let start = start as usize;
+        if !vals.may_start_with(self.in_buf[start]) {
+            return false;
+        }
         let here = self.eight_at(start);
 
-        for val in vals {
+        for val in vals.vals {
             // The values go from the shortest: one that would overrun ends the search.
             if start + val.text.len() > self.length {
                 return false;
@@ -4965,6 +5029,22 @@ impl Metaphone3 {
         false
     }
 
+    /// The letter after the one being encoded; 0, the padding, after the last.
+    #[inline]
+    fn next(&self) -> u8 {
+        self.in_buf[self.idx + 1]
+    }
+
+    /// The letter before the one being encoded; 0 before the first.
+    #[inline]
+    fn previous(&self) -> u8 {
+        if self.idx > 0 {
+            self.in_buf[self.idx - 1]
+        } else {
+            0
+        }
+    }
+
     /// The eight bytes of the word from `start` on as one number, the first of them lowest;
     /// the word is followed by as many bytes of padding (see `encode`).
     #[inline]
@@ -4975,7 +5055,7 @@ impl Metaphone3 {
     }
 
     /// Returns true if we're at the start of the string and it starts with one of the given vals
-    fn string_at_start(&self, offset: isize, vals: &[Pat]) -> bool {
+    fn string_at_start(&self, offset: isize, vals: &Pats) -> bool {
         if offset != -(self.idx as isize) {
             return false;
         }
@@ -4984,7 +5064,8 @@ impl Metaphone3 {
 
     /// Returns true if one of the given substrings is located at the relative offset
     /// and uses all the remaining letters of the input
-    fn string_at_end(&self, offset: isize, vals: &[Pat]) -> bool {
+    #[inline(always)]
+    fn string_at_end(&self, offset: isize, vals: &Pats) -> bool {
         let start = self.idx as isize + offset;
 
         if start < 0 || start >= self.length as isize {
@@ -4992,13 +5073,15 @@ impl Metaphone3 {
         }
         let start = start as usize;
 
-        if vals.is_empty() || start + vals[0].text.len() > self.length {
+        if !vals.may_start_with(self.in_buf[start])
+            || !vals.may_end_with(self.in_buf[self.last_idx])
+        {
             return false;
         }
         let here = self.eight_at(start);
         let left = self.length - start;
 
-        for val in vals {
+        for val in vals.vals {
             if val.text.len() == left && val.is_at(here) && val.rest_is_at(&self.in_buf[start..]) {
                 return true;
             }
@@ -5008,13 +5091,18 @@ impl Metaphone3 {
     }
 
     /// Check if entire string starts with one of the given values
-    fn string_start(&self, vals: &[Pat]) -> bool {
+    #[inline(always)]
+    fn string_start(&self, vals: &Pats) -> bool {
         self.string_at(-(self.idx as isize), vals)
     }
 
     /// Check if entire string ends with one of the given values (regardless of current position)
-    fn string_end(&self, vals: &[Pat]) -> bool {
-        for val in vals {
+    #[inline(always)]
+    fn string_end(&self, vals: &Pats) -> bool {
+        if !vals.may_end_with(self.in_buf[self.last_idx]) {
+            return false;
+        }
+        for val in vals.vals {
             let val = val.text;
             let val_len = val.len();
             if val_len > self.length {
@@ -5030,8 +5118,13 @@ impl Metaphone3 {
     }
 
     /// Check if entire string exactly matches one of the given values
-    fn string_exact(&self, vals: &[Pat]) -> bool {
-        for val in vals {
+    #[inline(always)]
+    fn string_exact(&self, vals: &Pats) -> bool {
+        if !vals.may_start_with(self.in_buf[0]) || !vals.may_end_with(self.in_buf[self.last_idx])
+        {
+            return false;
+        }
+        for val in vals.vals {
             let val = val.text;
             if val.len() != self.length {
                 continue;
