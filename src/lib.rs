@@ -204,13 +204,12 @@ impl Metaphone3 {
         }
 
         // Convert to strings
-        let primary: String = self.prim_buf.iter().map(|&b| char::from(b)).collect();
-        let secondary: String = self.second_buf.iter().map(|&b| char::from(b)).collect();
-
-        if primary == secondary {
-            (primary, String::new())
+        // The keys are ASCII: every character added to them is.
+        let key = |buf: &[u8]| String::from(std::str::from_utf8(buf).unwrap_or_default());
+        if self.prim_buf == self.second_buf {
+            (key(&self.prim_buf), String::new())
         } else {
-            (primary, secondary)
+            (key(&self.prim_buf), key(&self.second_buf))
         }
     }
 
@@ -4881,13 +4880,17 @@ impl Metaphone3 {
     /// Returns true if `buf` starts with `s`.
     #[inline]
     fn buf_starts_with(buf: &[u8], s: &str) -> bool {
-        buf.starts_with(s.as_bytes())
+        // Compared byte by byte: the values are a few letters long, and a call to `memcmp`
+        // costs more than comparing them.
+        let s = s.as_bytes();
+        buf.len() >= s.len() && buf.iter().zip(s).all(|(a, b)| a == b)
     }
 
     /// Returns true if `buf` equals `s` exactly.
     #[inline]
     fn buf_eq_str(buf: &[u8], s: &str) -> bool {
-        buf == s.as_bytes()
+        let s = s.as_bytes();
+        buf.len() == s.len() && buf.iter().zip(s).all(|(a, b)| a == b)
     }
 
     /// Returns true if one of the given substrings is located at the
@@ -5094,10 +5097,11 @@ impl Metaphone3 {
         while (Self::is_vowel_char(c) || c == b'W') && pos < self.length {
             let off = pos as isize - self.idx as isize;
 
-            // Check for Polish/Slavic endings
-            if self.string_at(off, &["WICZ", "WITZ", "WIAK"])
-                || self.string_at(off - 1, &["EWSKI", "EWSKY", "OWSKI", "OWSKY"])
-                || self.string_at_end(off, &["WICKI", "WACKI"])
+            // Check for Polish/Slavic endings: each of them has its W here.
+            if c == b'W'
+                && (self.string_at(off, &["WICZ", "WITZ", "WIAK"])
+                    || self.string_at(off - 1, &["EWSKI", "EWSKY", "OWSKI", "OWSKY"])
+                    || self.string_at_end(off, &["WICKI", "WACKI"]))
             {
                 break;
             }
