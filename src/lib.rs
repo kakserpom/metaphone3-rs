@@ -2377,14 +2377,16 @@ impl Metaphone3 {
 
         self.interpolate_vowel_when_cons_l_at_end();
 
-        if self.encode_lely_to_l()
-            || self.encode_colonel()
-            || self.encode_french_ault()
-            || self.encode_french_euil()
-            || self.encode_french_oulx()
-            || self.encode_silent_l_in_lm()
-            || self.encode_silent_l_in_lk_lv()
-            || self.encode_silent_l_in_ould()
+        // As in `encode_s`: a rule is tried where the letter after the L is one of its values'.
+        let n = self.next();
+        if (n == b'E' && self.encode_lely_to_l())
+            || (n == b'O' && self.encode_colonel())
+            || (n == b'T' && self.encode_french_ault())
+            || (self.idx == self.last_idx && self.encode_french_euil())
+            || (n == b'X' && self.encode_french_oulx())
+            || (matches!(n, b'M' | b'N') && self.encode_silent_l_in_lm())
+            || (matches!(n, b'K' | b'F' | b'V' | b'D') && self.encode_silent_l_in_lk_lv())
+            || (n == b'D' && self.encode_silent_l_in_ould())
         {
             return;
         }
@@ -2972,11 +2974,17 @@ impl Metaphone3 {
     }
 
     fn encode_r(&mut self) {
-        if self.encode_rz() {
+        // As in `encode_s`: -RZ- has a Z after the R; a silent R is the last letter, or has one
+        // of B, S, C after it, or a U before it.
+        let n = self.next();
+        if n == b'Z' && self.encode_rz() {
             return;
         }
 
-        if !self.test_silent_r() && !self.encode_vowel_re_transposition() {
+        let may_be_silent = self.idx == self.last_idx
+            || matches!(n, b'B' | b'S' | b'C')
+            || self.previous() == b'U';
+        if !(may_be_silent && self.test_silent_r()) && !self.encode_vowel_re_transposition() {
             self.metaph_add('R');
         }
 
@@ -4659,7 +4667,10 @@ impl Metaphone3 {
             }
         }
 
-        if !(!self.is_vowel_at(-2) && self.string_at(-1, pats!["LEWA", "LEWO", "LEWI"])) {
+        if !(self.next() == b'W'
+            && !self.is_vowel_at(-2)
+            && self.string_at(-1, pats!["LEWA", "LEWO", "LEWI"]))
+        {
             self.idx = self.skip_vowels(self.idx + 1);
         }
     }
