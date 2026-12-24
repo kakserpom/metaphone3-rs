@@ -375,17 +375,22 @@ impl Metaphone3 {
     }
 
     fn encode_c(&mut self) {
+        // As in `encode_s`: a rule is tried where the letter after the C is one of its values',
+        // or the word starts with a letter one of its words does.
+        let n = self.next();
+        let first = self.in_buf[0];
         if self.encode_silent_c_at_beginning()
-            || self.encode_ca_to_s()
-            || self.encode_co_to_s()
-            || self.encode_ch()
-            || self.encode_ccia()
-            || self.encode_cc()
-            || self.encode_ck_cg_cq()
-            || self.encode_c_front_vowel()
-            || self.encode_silent_c()
-            || self.encode_cz()
-            || self.encode_cs()
+            || (((self.idx == 0 && n == b'A') || matches!(first, b'F' | b'L' | b'G' | b'P'))
+                && self.encode_ca_to_s())
+            || ((n == b'O' || matches!(first, b'G' | b'F' | b'M')) && self.encode_co_to_s())
+            || (n == b'H' && self.encode_ch())
+            || (n == b'C' && self.encode_ccia())
+            || (n == b'C' && self.encode_cc())
+            || (matches!(n, b'K' | b'G' | b'Q') && self.encode_ck_cg_cq())
+            || (matches!(n, b'I' | b'E' | b'Y') && self.encode_c_front_vowel())
+            || (matches!(n, b'T' | b'S') && self.encode_silent_c())
+            || (n == b'Z' && self.encode_cz())
+            || ((n == b'S' || first == b'K') && self.encode_cs())
         {
             return;
         }
@@ -1011,12 +1016,15 @@ impl Metaphone3 {
     }
 
     fn encode_d(&mut self) {
-        if self.encode_dg()
-            || self.encode_dj()
-            || self.encode_dt_dd()
-            || self.encode_d_to_j()
-            || self.encode_dous()
-            || self.encode_silent_d()
+        // As in `encode_s`; a D silent at the end of a French word is told by the word's end.
+        let n = self.next();
+        if (n == b'G' && self.encode_dg())
+            || (n == b'J' && self.encode_dj())
+            || (matches!(n, b'T' | b'D') && self.encode_dt_dd())
+            || (matches!(n, b'U' | b'I' | b'E') && self.encode_d_to_j())
+            || (n == b'U' && self.encode_dous())
+            || ((matches!(n, b'N' | b'K' | b'S') || self.in_buf[self.last_idx] == b'D')
+                && self.encode_silent_d())
         {
             return;
         }
@@ -1148,19 +1156,23 @@ impl Metaphone3 {
     }
 
     fn encode_g(&mut self) {
-        if self.encode_silent_g_at_beginning()
-            || self.encode_gg()
-            || self.encode_gk()
-            || self.encode_gh()
-            || self.encode_silent_g()
-            || self.encode_gn()
-            || self.encode_gl()
+        // As in `encode_s`.
+        let n = self.next();
+        let first = self.in_buf[0];
+        if (n == b'N' && self.encode_silent_g_at_beginning())
+            || (n == b'G' && self.encode_gg())
+            || (n == b'K' && self.encode_gk())
+            || (n == b'H' && self.encode_gh())
+            || ((matches!(n, b'M' | b'T') || matches!(first, b'H' | b'N'))
+                && self.encode_silent_g())
+            || (n == b'N' && self.encode_gn())
+            || (n == b'L' && self.encode_gl())
             || self.encode_initial_g_front_vowel()
-            || self.encode_nger()
-            || self.encode_ger()
-            || self.encode_gel()
-            || self.encode_non_initial_g_front_vowel()
-            || self.encode_ga_to_j()
+            || (n == b'E' && self.encode_nger())
+            || (n == b'E' && self.encode_ger())
+            || (n == b'E' && self.encode_gel())
+            || (matches!(n, b'E' | b'I' | b'Y') && self.encode_non_initial_g_front_vowel())
+            || ((n == b'A' || first == b'G') && self.encode_ga_to_j())
         {
             return;
         }
@@ -2634,10 +2646,12 @@ impl Metaphone3 {
     }
 
     fn encode_m(&mut self) {
-        if self.encode_silent_m_at_beginning()
-            || self.encode_mr_and_mrs()
-            || self.encode_mac()
-            || self.encode_mpt()
+        // As in `encode_s`; MR and MRS are whole words, and a MAC- starts one.
+        let n = self.next();
+        if (n == b'N' && self.encode_silent_m_at_beginning())
+            || (self.length <= 3 && self.encode_mr_and_mrs())
+            || (self.idx == 0 && self.encode_mac())
+            || (n == b'P' && self.encode_mpt())
         {
             return;
         }
@@ -4025,12 +4039,17 @@ impl Metaphone3 {
     }
 
     fn encode_w(&mut self) {
-        if self.encode_silent_w_at_beginning()
-            || self.encode_witz_wicz()
-            || self.encode_wr()
+        // As in `encode_s`.
+        let n = self.next();
+        if (n == b'R' && self.encode_silent_w_at_beginning())
+            || (n == b'I' && self.encode_witz_wicz())
+            || (n == b'R' && self.encode_wr())
             || self.encode_initial_w_vowel()
-            || self.encode_wh()
-            || self.encode_eastern_european_w()
+            || (n == b'H' && self.encode_wh())
+            || ((self.idx == self.last_idx
+                || matches!(n, b'S' | b'I' | b'A')
+                || self.in_buf[0] == b'S')
+                && self.encode_eastern_european_w())
         {
             return;
         }
