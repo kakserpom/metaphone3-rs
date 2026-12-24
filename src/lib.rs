@@ -44,6 +44,10 @@ mod tests;
 
 const METAPH_MAX_LENGTH: usize = 8;
 
+/// The byte a character beyond Latin-1 is held as (see `Metaphone3::in_buf`): `ÿ`, which no
+/// word in upper case has and no rule names.
+const OTHER: u8 = 0xFF;
+
 use smartstring::alias::CompactString as String;
 
 /// A Metaphone 3 encoder.
@@ -54,12 +58,14 @@ use smartstring::alias::CompactString as String;
 /// [`encode`](Metaphone3::encode). A single instance can encode many words and
 /// reuses its internal buffers between calls.
 pub struct Metaphone3 {
-    in_buf: Vec<char>,
+    /// The word in upper case, a byte to a character: ASCII and Latin-1 as their code points,
+    /// any other character as [`OTHER`] — no rule looks at one.
+    in_buf: Vec<u8>,
     length: usize,
     idx: usize,
     last_idx: usize,
-    prim_buf: Vec<char>,
-    second_buf: Vec<char>,
+    prim_buf: Vec<u8>,
+    second_buf: Vec<u8>,
     encode_vowels: bool,
     encode_exact: bool,
     flag_al_inversion: bool,
@@ -122,8 +128,16 @@ impl Metaphone3 {
         // Uppercase char-by-char, reusing the existing buffer's capacity to avoid
         // allocating a temporary String plus a fresh Vec on every call.
         self.in_buf.clear();
-        self.in_buf
-            .extend(word.chars().flat_map(char::to_uppercase));
+        if word.is_ascii() {
+            self.in_buf
+                .extend(word.bytes().map(|b| b.to_ascii_uppercase()));
+        } else {
+            self.in_buf.extend(
+                word.chars()
+                    .flat_map(char::to_uppercase)
+                    .map(|c| u8::try_from(u32::from(c)).unwrap_or(OTHER)),
+            );
+        }
         self.length = self.in_buf.len();
         self.last_idx = self.length - 1;
 
@@ -146,29 +160,29 @@ impl Metaphone3 {
             let c = self.in_buf[self.idx];
 
             match c {
-                'B' => self.encode_b(),
-                'ß' | 'Ç' => self.metaph_add('S'),
-                'C' => self.encode_c(),
-                'D' => self.encode_d(),
-                'F' => self.encode_f(),
-                'G' => self.encode_g(),
-                'H' => self.encode_h(),
-                'J' => self.encode_j(),
-                'K' => self.encode_k(),
-                'L' => self.encode_l(),
-                'M' => self.encode_m(),
-                'N' => self.encode_n(),
-                'Ñ' => self.metaph_add('N'),
-                'P' => self.encode_p(),
-                'Q' => self.encode_q(),
-                'R' => self.encode_r(),
-                'S' => self.encode_s(),
-                'T' => self.encode_t(),
-                'Ð' | 'Þ' => self.metaph_add('0'),
-                'V' => self.encode_v(),
-                'W' => self.encode_w(),
-                'X' => self.encode_x(),
-                'Z' => self.encode_z(),
+                b'B' => self.encode_b(),
+                0xC7 /* Ç */ => self.metaph_add('S'),
+                b'C' => self.encode_c(),
+                b'D' => self.encode_d(),
+                b'F' => self.encode_f(),
+                b'G' => self.encode_g(),
+                b'H' => self.encode_h(),
+                b'J' => self.encode_j(),
+                b'K' => self.encode_k(),
+                b'L' => self.encode_l(),
+                b'M' => self.encode_m(),
+                b'N' => self.encode_n(),
+                0xD1 /* Ñ */ => self.metaph_add('N'),
+                b'P' => self.encode_p(),
+                b'Q' => self.encode_q(),
+                b'R' => self.encode_r(),
+                b'S' => self.encode_s(),
+                b'T' => self.encode_t(),
+                0xD0 | 0xDE /* Ð Þ */ => self.metaph_add('0'),
+                b'V' => self.encode_v(),
+                b'W' => self.encode_w(),
+                b'X' => self.encode_x(),
+                b'Z' => self.encode_z(),
                 _ => {
                     if Self::is_vowel_char(c) {
                         self.encode_vowels();
@@ -190,8 +204,8 @@ impl Metaphone3 {
         }
 
         // Convert to strings
-        let primary: String = self.prim_buf.iter().copied().collect();
-        let secondary: String = self.second_buf.iter().copied().collect();
+        let primary: String = self.prim_buf.iter().map(|&b| char::from(b)).collect();
+        let secondary: String = self.second_buf.iter().map(|&b| char::from(b)).collect();
 
         if primary == secondary {
             (primary, String::new())
@@ -217,7 +231,7 @@ impl Metaphone3 {
         if self.char_next_is('B')
             || (self.char_next_is('P')
                 && self.idx + 2 < self.length
-                && self.in_buf[self.idx + 2] != 'H')
+                && self.in_buf[self.idx + 2] != b'H')
         {
             self.idx += 1;
         }
@@ -666,7 +680,7 @@ impl Metaphone3 {
 
     fn encode_cc(&mut self) -> bool {
         //double 'C', but not if e.g. 'McClellan'
-        if self.string_at(0, &["CC"]) && !(self.idx == 1 && self.in_buf[0] == 'M') {
+        if self.string_at(0, &["CC"]) && !(self.idx == 1 && self.in_buf[0] == b'M') {
             // exception
             if self.string_at(-3, &["FLACCID"]) {
                 self.metaph_add('S');
@@ -1706,7 +1720,7 @@ impl Metaphone3 {
                 self.idx += 1;
                 // don't encode vowels twice
                 while self.idx < self.length
-                    && (Self::is_vowel_char(self.in_buf[self.idx]) || self.in_buf[self.idx] == 'W')
+                    && (Self::is_vowel_char(self.in_buf[self.idx]) || self.in_buf[self.idx] == b'W')
                 {
                     self.idx += 1;
                 }
@@ -3903,7 +3917,7 @@ impl Metaphone3 {
         if self.string_at_end(0, &["WICZ", "WITZ"]) {
             if self.encode_vowels {
                 // don't dupe A's
-                if !self.prim_buf.is_empty() && self.prim_buf[self.prim_buf.len() - 1] == 'A' {
+                if !self.prim_buf.is_empty() && self.prim_buf[self.prim_buf.len() - 1] == b'A' {
                     self.metaph_add_str("TS", "FAX");
                 } else {
                     self.metaph_add_str("ATS", "FAX");
@@ -4842,7 +4856,7 @@ impl Metaphone3 {
         if idx < 0 || idx >= self.length as isize {
             return false;
         }
-        self.in_buf[idx as usize] == c
+        self.in_buf[idx as usize] == c as u8
     }
 
     /// Convenience method to check next character
@@ -4860,32 +4874,20 @@ impl Metaphone3 {
     }
 
     /// Check if a character is a vowel
-    fn is_vowel_char(c: char) -> bool {
-        matches!(c, 'A' | 'E' | 'I' | 'O' | 'U' | 'Y')
+    fn is_vowel_char(c: u8) -> bool {
+        matches!(c, b'A' | b'E' | b'I' | b'O' | b'U' | b'Y')
     }
 
-    /// Returns true if `buf` starts with the characters of `s` (allocation-free).
-    fn buf_starts_with(buf: &[char], s: &str) -> bool {
-        let mut i = 0;
-        for c in s.chars() {
-            match buf.get(i) {
-                Some(&b) if b == c => i += 1,
-                _ => return false,
-            }
-        }
-        true
+    /// Returns true if `buf` starts with `s`.
+    #[inline]
+    fn buf_starts_with(buf: &[u8], s: &str) -> bool {
+        buf.starts_with(s.as_bytes())
     }
 
-    /// Returns true if `buf` equals the characters of `s` exactly (allocation-free).
-    fn buf_eq_str(buf: &[char], s: &str) -> bool {
-        let mut chars = s.chars();
-        for &b in buf {
-            match chars.next() {
-                Some(c) if c == b => {}
-                _ => return false,
-            }
-        }
-        chars.next().is_none()
+    /// Returns true if `buf` equals `s` exactly.
+    #[inline]
+    fn buf_eq_str(buf: &[u8], s: &str) -> bool {
+        buf == s.as_bytes()
     }
 
     /// Returns true if one of the given substrings is located at the
@@ -4989,7 +4991,7 @@ impl Metaphone3 {
 
     /// Check if string contains the given value anywhere
     fn string_contains(&self, val: &str) -> bool {
-        let val_len = val.chars().count();
+        let val_len = val.len();
 
         if val_len > self.length {
             return false;
@@ -5018,18 +5020,18 @@ impl Metaphone3 {
         if prim != '\0'
             && !(prim == 'A'
                 && !self.prim_buf.is_empty()
-                && self.prim_buf[self.prim_buf.len() - 1] == 'A')
+                && self.prim_buf[self.prim_buf.len() - 1] == b'A')
         {
-            self.prim_buf.push(prim);
+            self.prim_buf.push(prim as u8);
         }
 
         // Add to secondary buffer if not null (don't duplicate A's)
         if second != '\0'
             && !(second == 'A'
                 && !self.second_buf.is_empty()
-                && self.second_buf[self.second_buf.len() - 1] == 'A')
+                && self.second_buf[self.second_buf.len() - 1] == b'A')
         {
-            self.second_buf.push(second);
+            self.second_buf.push(second as u8);
         }
     }
 
@@ -5038,22 +5040,18 @@ impl Metaphone3 {
         // Add primary string (don't duplicate A's)
         if !(prim == "A"
             && !self.prim_buf.is_empty()
-            && self.prim_buf[self.prim_buf.len() - 1] == 'A')
+            && self.prim_buf[self.prim_buf.len() - 1] == b'A')
         {
-            for c in prim.chars() {
-                self.prim_buf.push(c);
-            }
+            self.prim_buf.extend_from_slice(prim.as_bytes());
         }
 
         // Add secondary string (don't duplicate A's)
         if !second.is_empty()
             && !(second == "A"
                 && !self.second_buf.is_empty()
-                && self.second_buf[self.second_buf.len() - 1] == 'A')
+                && self.second_buf[self.second_buf.len() - 1] == b'A')
         {
-            for c in second.chars() {
-                self.second_buf.push(c);
-            }
+            self.second_buf.extend_from_slice(second.as_bytes());
         }
     }
 
@@ -5093,7 +5091,7 @@ impl Metaphone3 {
         let mut pos = at;
         let mut c = self.in_buf[pos];
 
-        while (Self::is_vowel_char(c) || c == 'W') && pos < self.length {
+        while (Self::is_vowel_char(c) || c == b'W') && pos < self.length {
             let off = pos as isize - self.idx as isize;
 
             // Check for Polish/Slavic endings
@@ -5108,9 +5106,9 @@ impl Metaphone3 {
 
             // Check for WH combinations
             if pos >= 2
-                && self.in_buf[pos - 1] == 'W'
+                && self.in_buf[pos - 1] == b'W'
                 && pos < self.length
-                && self.in_buf[pos] == 'H'
+                && self.in_buf[pos] == b'H'
             {
                 let off2 = pos as isize - self.idx as isize;
                 if !self.string_at(
@@ -5150,7 +5148,7 @@ impl Metaphone3 {
         }
 
         let first = self.in_buf[0];
-        if first == 'J' || first == 'W' {
+        if first == b'J' || first == b'W' {
             return true;
         }
 
@@ -5169,8 +5167,8 @@ impl Metaphone3 {
         Self::root_or_inflections_slice(&self.in_buf[from..], root)
     }
 
-    fn root_or_inflections_slice(in_word: &[char], root: &str) -> bool {
-        let root_chars: Vec<char> = root.chars().collect();
+    fn root_or_inflections_slice(in_word: &[u8], root: &str) -> bool {
+        let root_chars = root.as_bytes();
         let len_diff = in_word.len() as isize - root_chars.len() as isize;
 
         // there's no alternate shorter than the root itself
@@ -5196,7 +5194,7 @@ impl Metaphone3 {
             if len_diff == 0 {
                 //exact match
                 return true;
-            } else if len_diff == 1 && in_word.len() > 1 && in_word[1] == 'S' {
+            } else if len_diff == 1 && in_word.len() > 1 && in_word[1] == b'S' {
                 // match with an extra S
                 return true;
             }
@@ -5204,9 +5202,9 @@ impl Metaphone3 {
 
         // different paths if the last letter is 'E' or not
         let mut len_diff = len_diff;
-        let in_word = if root_chars[last] == 'E' {
+        let in_word = if root_chars[last] == b'E' {
             // check ED
-            if len_diff == 1 && in_word.len() >= 2 && in_word[0] == 'E' && in_word[1] == 'D' {
+            if len_diff == 1 && in_word.len() >= 2 && in_word[0] == b'E' && in_word[1] == b'D' {
                 return true;
             }
             // we now consider the 'E' to be a difference
@@ -5222,8 +5220,8 @@ impl Metaphone3 {
 
             if len_diff == 2
                 && in_word.len() >= 3
-                && in_word[1] == 'E'
-                && (in_word[2] == 'S' || in_word[2] == 'D')
+                && in_word[1] == b'E'
+                && (in_word[2] == b'S' || in_word[2] == b'D')
             {
                 return true;
             }
@@ -5235,13 +5233,13 @@ impl Metaphone3 {
         // at this point our root and inWord match, so now we're just checking the endings
         // of the inWord starting at index "last"
 
-        if len_diff == 3 && in_word.len() >= 3 && in_word[..3] == ['I', 'N', 'G'] {
+        if len_diff == 3 && in_word.len() >= 3 && in_word[..3] == *b"ING" {
             // check ING
             return true;
-        } else if len_diff == 5 && in_word.len() >= 5 && in_word[..5] == ['I', 'N', 'G', 'L', 'Y'] {
+        } else if len_diff == 5 && in_word.len() >= 5 && in_word[..5] == *b"INGLY" {
             // check INGLY
             return true;
-        } else if len_diff == 1 && !in_word.is_empty() && in_word[0] == 'Y' {
+        } else if len_diff == 1 && !in_word.is_empty() && in_word[0] == b'Y' {
             // check Y
             return true;
         }
