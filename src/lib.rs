@@ -44,6 +44,94 @@ mod tests;
 
 const METAPH_MAX_LENGTH: usize = 8;
 
+/// A key as it is made: its first [`METAPH_MAX_LENGTH`] characters — the ones it is returned
+/// with — how many were added to it in all, and the last of them.
+#[derive(Clone, Copy)]
+struct Key {
+    bytes: [u8; METAPH_MAX_LENGTH],
+    len: usize,
+    /// The character added last, 0 before any.
+    last: u8,
+}
+
+impl Key {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; METAPH_MAX_LENGTH],
+            len: 0,
+            last: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        if let Some(slot) = self.bytes.get_mut(self.len) {
+            *slot = byte;
+        }
+        self.len += 1;
+        self.last = byte;
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The characters the key is returned with.
+    fn kept(&self) -> &[u8] {
+        &self.bytes[..self.len.min(METAPH_MAX_LENGTH)]
+    }
+
+    fn to_string(self) -> String {
+        // ASCII: every character added to a key is.
+        self.kept().iter().map(|&byte| char::from(byte)).collect()
+    }
+}
+
+/// A value a rule looks for in the word, with its first eight bytes as one number so that it
+/// is compared with the word's in one step.
+#[derive(Clone, Copy)]
+struct Pat {
+    text: &'static str,
+    /// The first eight bytes (or all of them, if fewer), the first of them lowest.
+    bits: u64,
+    /// The bits of `bits` that are of the value.
+    mask: u64,
+}
+
+impl Pat {
+    const fn new(text: &'static str) -> Self {
+        let bytes = text.as_bytes();
+        let (mut bits, mut mask, mut at) = (0u64, 0u64, 0);
+        while at < bytes.len() && at < 8 {
+            bits |= (bytes[at] as u64) << (8 * at);
+            mask |= 0xFF << (8 * at);
+            at += 1;
+        }
+        Self { text, bits, mask }
+    }
+
+    /// Whether the value's first eight bytes are the first of `here` (see `eight_at`).
+    #[inline]
+    fn is_at(&self, here: u64) -> bool {
+        here & self.mask == self.bits
+    }
+
+    /// Whether what the value has beyond eight bytes follows in `buf`, which starts where the
+    /// value does.
+    #[inline]
+    fn rest_is_at(&self, buf: &[u8]) -> bool {
+        self.text.len() <= 8 || Metaphone3::buf_starts_with(buf, self.text)
+    }
+}
+
+/// The values of a rule, made at compile time.
+macro_rules! pats {
+    ($($text:literal),+ $(,)?) => {{
+        const PATS: &[Pat] = &[$(Pat::new($text)),+];
+        PATS
+    }};
+}
+
 /// The byte a character beyond Latin-1 is held as (see `Metaphone3::in_buf`): `ÿ`, which no
 /// word in upper case has and no rule names.
 const OTHER: u8 = 0xFF;
@@ -64,8 +152,8 @@ pub struct Metaphone3 {
     length: usize,
     idx: usize,
     last_idx: usize,
-    prim_buf: Vec<u8>,
-    second_buf: Vec<u8>,
+    prim_buf: Key,
+    second_buf: Key,
     encode_vowels: bool,
     encode_exact: bool,
     flag_al_inversion: bool,
@@ -80,8 +168,8 @@ impl Metaphone3 {
             length: 0,
             idx: 0,
             last_idx: 0,
-            prim_buf: Vec::new(),
-            second_buf: Vec::new(),
+            prim_buf: Key::new(),
+            second_buf: Key::new(),
             encode_vowels: false,
             encode_exact: false,
             flag_al_inversion: false,
@@ -129,8 +217,8 @@ impl Metaphone3 {
         // allocating a temporary String plus a fresh Vec on every call.
         self.in_buf.clear();
         if word.is_ascii() {
-            self.in_buf
-                .extend(word.bytes().map(|b| b.to_ascii_uppercase()));
+            self.in_buf.extend_from_slice(word.as_bytes());
+            self.in_buf.make_ascii_uppercase();
         } else {
             self.in_buf.extend(
                 word.chars()
@@ -140,12 +228,12 @@ impl Metaphone3 {
         }
         self.length = self.in_buf.len();
         self.last_idx = self.length - 1;
+        // Eight bytes that are no letter, so that eight can be read from any place in the word.
+        self.in_buf.extend_from_slice(&[0; 8]);
 
         // Prepare output buffers
-        self.prim_buf.clear();
-        self.prim_buf.reserve(METAPH_MAX_LENGTH);
-        self.second_buf.clear();
-        self.second_buf.reserve(METAPH_MAX_LENGTH);
+        self.prim_buf = Key::new();
+        self.second_buf = Key::new();
 
         // Main encoding loop - rune by rune through the input
         self.idx = 0;
@@ -195,21 +283,10 @@ impl Metaphone3 {
             self.idx += 1;
         }
 
-        // Trim buffers if needed
-        if self.prim_buf.len() > METAPH_MAX_LENGTH {
-            self.prim_buf.truncate(METAPH_MAX_LENGTH);
-        }
-        if self.second_buf.len() > METAPH_MAX_LENGTH {
-            self.second_buf.truncate(METAPH_MAX_LENGTH);
-        }
-
-        // Convert to strings
-        // The keys are ASCII: every character added to them is.
-        let key = |buf: &[u8]| String::from(std::str::from_utf8(buf).unwrap_or_default());
-        if self.prim_buf == self.second_buf {
-            (key(&self.prim_buf), String::new())
+        if self.prim_buf.kept() == self.second_buf.kept() {
+            (self.prim_buf.to_string(), String::new())
         } else {
-            (key(&self.prim_buf), key(&self.second_buf))
+            (self.prim_buf.to_string(), self.second_buf.to_string())
         }
     }
 
@@ -239,7 +316,7 @@ impl Metaphone3 {
     /// Encodes silent 'B' for cases not covered under "-mb-"
     fn encode_silent_b(&mut self) -> bool {
         //'debt', 'doubt', 'subtle'
-        if self.string_at(-2, &["DEBT", "SUBTL", "SUBTIL"]) || self.string_at(-3, &["DOUBT"]) {
+        if self.string_at(-2, pats!["DEBT", "SUBTL", "SUBTIL"]) || self.string_at(-3, pats!["DOUBT"]) {
             self.metaph_add('T');
             self.idx += 1;
             return true;
@@ -264,24 +341,24 @@ impl Metaphone3 {
             return;
         }
 
-        if !self.string_at(-1, &["C", "K", "G", "Q"]) {
+        if !self.string_at(-1, pats!["C", "K", "G", "Q"]) {
             self.metaph_add('K');
         }
 
         //name sent in 'mac caffrey', 'mac gregor
-        if self.string_at(1, &[" C", " Q", " G"]) {
+        if self.string_at(1, pats![" C", " Q", " G"]) {
             self.idx += 1;
-        } else if self.string_at(1, &["C", "K", "Q"]) && !self.string_at(1, &["CE", "CI"]) {
+        } else if self.string_at(1, pats!["C", "K", "Q"]) && !self.string_at(1, pats!["CE", "CI"]) {
             self.idx += 1; // increment 1 here, so adjust offsets below
             // account for combinations such as Ro-ckc-liffe
-            if self.string_at(1, &["C", "K", "Q"]) && !self.string_at(2, &["CE", "CI"]) {
+            if self.string_at(1, pats!["C", "K", "Q"]) && !self.string_at(2, pats!["CE", "CI"]) {
                 self.idx += 1;
             }
         }
     }
 
     fn encode_silent_c_at_beginning(&mut self) -> bool {
-        if self.idx == 0 && self.string_at(0, &["CT", "CN"]) {
+        if self.idx == 0 && self.string_at(0, pats!["CT", "CN"]) {
             return true;
         }
         false
@@ -292,8 +369,8 @@ impl Metaphone3 {
     fn encode_ca_to_s(&mut self) -> bool {
         // Special case: 'caesar'.
         // Also, where cedilla not used, as in "linguica" => LNKS
-        if (self.idx == 0 && self.string_at(0, &["CAES", "CAEC", "CAEM"]))
-            || self.string_start(&[
+        if (self.idx == 0 && self.string_at(0, pats!["CAES", "CAEC", "CAEM"]))
+            || self.string_start(pats![
                 "FACADE",
                 "FRANCAIS",
                 "FRANCAIX",
@@ -314,9 +391,9 @@ impl Metaphone3 {
     //including cases where the cedilla has not been used
     fn encode_co_to_s(&mut self) -> bool {
         // e.g. 'coelecanth' => SLKN0
-        if (self.string_at(0, &["COEL"]) && (self.is_vowel_at(4) || self.idx + 3 == self.last_idx))
-            || self.string_at(0, &["COENA", "COENO"])
-            || self.string_start(&["GARCON", "FRANCOIS", "MELANCON"])
+        if (self.string_at(0, pats!["COEL"]) && (self.is_vowel_at(4) || self.idx + 3 == self.last_idx))
+            || self.string_at(0, pats!["COENA", "COENO"])
+            || self.string_start(pats!["GARCON", "FRANCOIS", "MELANCON"])
         {
             self.metaph_add('S');
             self.advance_counter(2, 0);
@@ -327,7 +404,7 @@ impl Metaphone3 {
     }
 
     fn encode_ch(&mut self) -> bool {
-        if !self.string_at(0, &["CH"]) {
+        if !self.string_at(0, pats!["CH"]) {
             return false;
         }
 
@@ -345,7 +422,7 @@ impl Metaphone3 {
         }
 
         if self.idx > 0 {
-            if self.string_start(&["MC"]) && self.idx == 1 {
+            if self.string_start(pats!["MC"]) && self.idx == 1 {
                 //e.g., "McHugh"
                 self.metaph_add('K');
             } else {
@@ -361,10 +438,10 @@ impl Metaphone3 {
 
     fn encode_chae(&mut self) -> bool {
         // e.g. 'michael'
-        if self.idx > 0 && self.string_at(2, &["AE"]) {
-            if self.string_start(&["RACHAEL"]) {
+        if self.idx > 0 && self.string_at(2, pats!["AE"]) {
+            if self.string_start(pats!["RACHAEL"]) {
                 self.metaph_add('X');
-            } else if !self.string_at(-1, &["C", "K", "G", "Q"]) {
+            } else if !self.string_at(-1, pats!["C", "K", "G", "Q"]) {
                 self.metaph_add('K');
             }
 
@@ -384,12 +461,12 @@ impl Metaphone3 {
         if (self.idx == 0
             && (self.string_at(
                 2,
-                &[
+                pats![
                     "AIM", "ETH", "ELM", "ASID", "AZAN", "UPPAH", "UTZPA", "ALLAH", "ALUTZ",
                     "AMETZ", "ESHVAN", "ADARIM", "ANUKAH", "ALLLOTH", "ANNUKAH", "AROSETH",
                 ],
             )))
-            || self.string_at(-3, &["CLACHAN"])
+            || self.string_at(-3, pats!["CLACHAN"])
         {
             self.metaph_add('H');
             self.advance_counter(2, 1);
@@ -400,9 +477,9 @@ impl Metaphone3 {
     }
 
     fn encode_silent_ch(&mut self) -> bool {
-        if self.string_at(-2, &["YACHT", "FUCHSIA"])
-            || self.string_start(&["STRACHAN", "CRICHTON"])
-            || (self.string_at(-3, &["DRACHM"]) && !self.string_at(-3, &["DRACHMA"]))
+        if self.string_at(-2, pats!["YACHT", "FUCHSIA"])
+            || self.string_start(pats!["STRACHAN", "CRICHTON"])
+            || (self.string_at(-3, pats!["DRACHM"]) && !self.string_at(-3, pats!["DRACHMA"]))
         {
             self.idx += 1;
             return true;
@@ -413,16 +490,16 @@ impl Metaphone3 {
 
     fn encode_ch_to_x(&mut self) -> bool {
         // e.g. 'approach', 'beach'
-        if (self.string_at(-2, &["OACH", "EACH", "EECH", "OUCH", "OOCH", "MUCH", "SUCH"])
-            && !self.string_at(-3, &["JOACH"]))
-            || self.string_at_end(-1, &["ACHA", "ACHO"]) // e.g. 'dacha', 'macho'
-            || self.string_at_end(0, &["CHOT", "CHOD", "CHAT"])
-            || (self.string_at_end(-1, &["OCHE"]) && !self.string_at(-2, &["DOCHE"]))
-            || self.string_at(-4, &["ATTACH", "DETACH", "KOVACH", "PARACHUT"])
-            || self.string_at(-5, &["SPINACH", "MASSACHU"])
-            || self.string_start(&["MACHAU"])
-            || (self.string_at(-3, &["THACH"]) && !self.string_at(2, &["E"])) // no ACHE
-            || self.string_at(-2, &["VACHON"])
+        if (self.string_at(-2, pats!["OACH", "EACH", "EECH", "OUCH", "OOCH", "MUCH", "SUCH"])
+            && !self.string_at(-3, pats!["JOACH"]))
+            || self.string_at_end(-1, pats!["ACHA", "ACHO"]) // e.g. 'dacha', 'macho'
+            || self.string_at_end(0, pats!["CHOT", "CHOD", "CHAT"])
+            || (self.string_at_end(-1, pats!["OCHE"]) && !self.string_at(-2, pats!["DOCHE"]))
+            || self.string_at(-4, pats!["ATTACH", "DETACH", "KOVACH", "PARACHUT"])
+            || self.string_at(-5, pats!["SPINACH", "MASSACHU"])
+            || self.string_start(pats!["MACHAU"])
+            || (self.string_at(-3, pats!["THACH"]) && !self.string_at(2, pats!["E"])) // no ACHE
+            || self.string_at(-2, pats!["VACHON"])
         {
             self.metaph_add('X');
             self.idx += 1;
@@ -436,11 +513,11 @@ impl Metaphone3 {
         //'ache', 'echo', alternate spelling of 'michael'
         if (self.idx == 1 && self.root_or_inflections("ACHE"))
             || ((self.idx > 3 && self.root_or_inflections_from(self.idx - 1, "ACHE"))
-                && self.string_start(&["EAR", "HEAD", "BACK", "HEART", "BELLY", "TOOTH"]))
-            || self.string_at(-1, &["ECHO"])
-            || self.string_at(-2, &["MICHEAL"])
-            || self.string_at(-4, &["JERICHO"])
-            || self.string_at(-5, &["LEPRECH"])
+                && self.string_start(pats!["EAR", "HEAD", "BACK", "HEART", "BELLY", "TOOTH"]))
+            || self.string_at(-1, pats!["ECHO"])
+            || self.string_at(-2, pats!["MICHEAL"])
+            || self.string_at(-4, pats!["JERICHO"])
+            || self.string_at(-5, pats!["LEPRECH"])
         {
             self.metaph_add_alt('K', 'X');
             self.idx += 1;
@@ -456,36 +533,36 @@ impl Metaphone3 {
 
         if (self.idx > 1
             && !self.is_vowel_at(-2)
-            && self.string_at(-1, &["ACH"])
-            && !self.string_at(-2, &["MACHADO", "MACHUCA", "LACHANC", "LACHAPE", "KACHATU"])
-            && !self.string_at(-3, &["KHACHAT"])
+            && self.string_at(-1, pats!["ACH"])
+            && !self.string_at(-2, pats!["MACHADO", "MACHUCA", "LACHANC", "LACHAPE", "KACHATU"])
+            && !self.string_at(-3, pats!["KHACHAT"])
             && (!self.char_at(2, 'I')
                 && (!self.char_at(2, 'E')
-                    || self.string_at(-2, &["BACHER", "MACHER", "MACHEN", "LACHER"])))
+                    || self.string_at(-2, pats!["BACHER", "MACHER", "MACHEN", "LACHER"])))
             || // e.g. 'brecht', 'fuchs'
-            (self.string_at(2, &["T", "S"]) && !self.string_start(&["LUNCHTIME", "WHICHSOEVER"]))
+            (self.string_at(2, pats!["T", "S"]) && !self.string_start(pats!["LUNCHTIME", "WHICHSOEVER"]))
             || // e.g. 'andromache'
-            self.string_start(&["SCHR"])
-            || (self.idx > 2 && self.string_at(-2, &["MACHE"]))
-            || (self.idx == 2 && self.string_at(-2, &["ZACH"]))
-            || self.string_at(-4, &["SCHACH"])
-            || self.string_at(-1, &["ACHEN"])
-            || self.string_at(-3, &["SPICH", "ZURCH", "BUECH"])
-            || (self.string_at(-3, &["KIRCH", "JOACH", "BLECH", "MALCH"])
-                && !(self.string_at(-3, &["KIRCHNER"]) || self.idx + 1 == self.last_idx)) // "kirch" and "blech" both get 'X'
-            || self.string_at_end(-2, &["NICH", "LICH", "BACH"])
-            || (self.string_at_end(-3, &["URICH", "BRICH", "ERICH", "DRICH", "NRICH"])
-                && !self.string_at_end(-5, &["ALDRICH"])
-                && !self.string_at_end(-6, &["GOODRICH"])
-                && !self.string_at_end(-7, &["GINGERICH"])))
-            || self.string_at_end(-4, &["ULRICH", "LFRICH", "LLRICH", "EMRICH", "ZURICH", "EYRICH"])
+            self.string_start(pats!["SCHR"])
+            || (self.idx > 2 && self.string_at(-2, pats!["MACHE"]))
+            || (self.idx == 2 && self.string_at(-2, pats!["ZACH"]))
+            || self.string_at(-4, pats!["SCHACH"])
+            || self.string_at(-1, pats!["ACHEN"])
+            || self.string_at(-3, pats!["SPICH", "ZURCH", "BUECH"])
+            || (self.string_at(-3, pats!["KIRCH", "JOACH", "BLECH", "MALCH"])
+                && !(self.string_at(-3, pats!["KIRCHNER"]) || self.idx + 1 == self.last_idx)) // "kirch" and "blech" both get 'X'
+            || self.string_at_end(-2, pats!["NICH", "LICH", "BACH"])
+            || (self.string_at_end(-3, pats!["URICH", "BRICH", "ERICH", "DRICH", "NRICH"])
+                && !self.string_at_end(-5, pats!["ALDRICH"])
+                && !self.string_at_end(-6, pats!["GOODRICH"])
+                && !self.string_at_end(-7, pats!["GINGERICH"])))
+            || self.string_at_end(-4, pats!["ULRICH", "LFRICH", "LLRICH", "EMRICH", "ZURICH", "EYRICH"])
             || // e.g., 'wachtler', 'wechsler', but not 'tichner'
-            ((self.string_at(-1, &["A", "O", "U", "E"]) || self.idx == 0)
-                && self.string_at(2, &["L", "R", "N", "M", "B", "H", "F", "V", "W", " "]))
+            ((self.string_at(-1, pats!["A", "O", "U", "E"]) || self.idx == 0)
+                && self.string_at(2, pats!["L", "R", "N", "M", "B", "H", "F", "V", "W", " "]))
         {
             // "CHR/L-" e.g. 'chris' do not get
             // alt pronunciation of 'X'
-            if self.string_at(2, &["R", "L"]) || self.is_slavo_germanic() {
+            if self.string_at(2, pats!["R", "L"]) || self.is_slavo_germanic() {
                 self.metaph_add('K');
             } else {
                 self.metaph_add_alt('K', 'X');
@@ -500,23 +577,23 @@ impl Metaphone3 {
     // Encode "-ARCH-". Some occurances are from greek roots and therefore encode
     // to 'K', others are from english words and therefore encode to 'X'
     fn encode_arch(&mut self) -> bool {
-        if self.string_at(-2, &["ARCH"]) {
+        if self.string_at(-2, pats!["ARCH"]) {
             // "-ARCH-" has many combining forms where "-CH-" => K because of its
             // derivation from the greek
             if ((self.is_vowel_at(2)
-                && self.string_at(-2, &["ARCHA", "ARCHI", "ARCHO", "ARCHU", "ARCHY"]))
+                && self.string_at(-2, pats!["ARCHA", "ARCHI", "ARCHO", "ARCHU", "ARCHY"]))
                 || self.string_at(
                     -2,
-                    &[
+                    pats![
                         "ARCHEA", "ARCHEG", "ARCHEO", "ARCHET", "ARCHEL", "ARCHES", "ARCHEP",
                         "ARCHEM", "ARCHEN",
                     ],
                 )
-                || self.string_at_end(-2, &["ARCH"])
-                || self.string_start(&["MENARCH"]))
+                || self.string_at_end(-2, pats!["ARCH"])
+                || self.string_start(pats!["MENARCH"]))
                 && (!self.root_or_inflections("ARCH")
-                    && !self.string_at(-4, &["SEARCH", "POARCH"])
-                    && !self.string_start(&[
+                    && !self.string_at(-4, pats!["SEARCH", "POARCH"])
+                    && !self.string_start(pats![
                         "ARCHER",
                         "ARCHIE",
                         "ARCHENEMY",
@@ -524,9 +601,9 @@ impl Metaphone3 {
                         "ARCHULETA",
                         "ARCHAMBAU",
                     ])
-                    && !((((self.string_at(-3, &["LARCH", "MARCH", "PARCH"])
-                        || self.string_at(-4, &["STARCH"]))
-                        && !self.string_start(&[
+                    && !((((self.string_at(-3, pats!["LARCH", "MARCH", "PARCH"])
+                        || self.string_at(-4, pats!["STARCH"]))
+                        && !self.string_start(pats![
                             "EPARCH",
                             "NOMARCH",
                             "EXILARCH",
@@ -536,8 +613,8 @@ impl Metaphone3 {
                             "MARCHETTI",
                         ]))
                         || self.root_or_inflections("STARCH"))
-                        && (!self.string_at(-2, &["ARCHU", "ARCHY"])
-                            || self.string_start(&["STARCHY"]))))
+                        && (!self.string_at(-2, pats!["ARCHU", "ARCHY"])
+                            || self.string_start(pats!["STARCHY"]))))
             {
                 self.metaph_add_alt('K', 'X');
             } else {
@@ -554,43 +631,43 @@ impl Metaphone3 {
         // greek roots e.g. 'chemistry', 'chorus', ch at beginning of root
         if (self.string_at(
             0,
-            &[
+            pats![
                 "CHAMOM", "CHARAC", "CHARIS", "CHARTO", "CHARTU", "CHARYB", "CHRIST", "CHEMIC",
                 "CHILIA",
             ],
         ) || (self.string_at(
             0,
-            &[
+            pats![
                 "CHEMI", "CHEMO", "CHEMU", "CHEMY", "CHOND", "CHONA", "CHONI", "CHOIR", "CHASM",
                 "CHARO", "CHROM", "CHROI", "CHAMA", "CHALC", "CHALD", "CHAET", "CHIRO", "CHILO",
                 "CHELA", "CHOUS", "CHEIL", "CHEIR", "CHEIM", "CHITI", "CHEOP",
             ],
-        ) && !(self.string_at(0, &["CHEMIN"]) || self.string_at(-2, &["ANCHONDO"])))
-            || (self.string_at(0, &["CHISM", "CHELI"])
+        ) && !(self.string_at(0, pats!["CHEMIN"]) || self.string_at(-2, pats!["ANCHONDO"])))
+            || (self.string_at(0, pats!["CHISM", "CHELI"])
                 && // exclude spanish "machismo"
-                !(self.string_start(&["MICHEL", "MACHISMO", "RICHELIEU", "REVANCHISM"])
-                    || self.string_exact(&["CHISM"])))
+                !(self.string_start(pats!["MICHEL", "MACHISMO", "RICHELIEU", "REVANCHISM"])
+                    || self.string_exact(pats!["CHISM"])))
             || // include e.g. "chorus", "chyme", "chaos"
-            (self.string_at(0, &["CHOR", "CHOL", "CHYM", "CHYL", "CHLO", "CHOS", "CHUS", "CHOE"])
-                && !self.string_start(&["CHOLLO", "CHOLLA", "CHORIZ"]))
+            (self.string_at(0, pats!["CHOR", "CHOL", "CHYM", "CHYL", "CHLO", "CHOS", "CHUS", "CHOE"])
+                && !self.string_start(pats!["CHOLLO", "CHOLLA", "CHORIZ"]))
             || // "chaos" => K but not "chao"
-            (self.string_at(0, &["CHAO"]) && self.idx + 3 != self.last_idx)
+            (self.string_at(0, pats!["CHAO"]) && self.idx + 3 != self.last_idx)
             || // e.g. "abranchiate"
-            (self.string_at(0, &["CHIA"]) && !self.string_start(&["CHIAPAS", "APPALACHIA"]))
+            (self.string_at(0, pats!["CHIA"]) && !self.string_start(pats!["CHIAPAS", "APPALACHIA"]))
             || // e.g. "chimera"
-            self.string_at(0, &["CHIMERA", "CHIMAER", "CHIMERI"])
+            self.string_at(0, pats!["CHIMERA", "CHIMAER", "CHIMERI"])
             || // e.g. "chameleon"
-            self.string_start(&["CHAME", "CHELO", "CHITO"])
+            self.string_start(pats!["CHAME", "CHELO", "CHITO"])
             || // e.g. "spirochete"
             ((self.idx + 4 == self.last_idx || self.idx + 5 == self.last_idx)
-                && self.string_at(-1, &["OCHETE"])))
+                && self.string_at(-1, pats!["OCHETE"])))
             && // more exceptions where "-CH-" => X e.g. "chortle", "crocheter"
-            !(self.string_exact(&["CHORE", "CHOLO", "CHOLA"])
-                || self.string_at(0, &["CHORT", "CHOSE"])
-                || self.string_at(-3, &["CROCHET"])
-                || self.string_start(&["CHEMISE", "CHARISE", "CHARISS", "CHAROLE"]))
+            !(self.string_exact(pats!["CHORE", "CHOLO", "CHOLA"])
+                || self.string_at(0, pats!["CHORT", "CHOSE"])
+                || self.string_at(-3, pats!["CROCHET"])
+                || self.string_start(pats!["CHEMISE", "CHARISE", "CHARISS", "CHAROLE"]))
         {
-            if self.string_at(2, &["R", "L"]) {
+            if self.string_at(2, pats!["R", "L"]) {
                 self.metaph_add('K');
             } else {
                 self.metaph_add_alt('K', 'X');
@@ -606,40 +683,40 @@ impl Metaphone3 {
         //greek & other roots e.g. 'tachometer', 'orchid', ch in middle or end of root
         if self.string_at(
             -2,
-            &[
+            pats![
                 "LYCHN", "TACHO", "ORCHO", "ORCHI", "LICHO", "ORCHID", "NICHOL", "MECHAN",
                 "LICHEN", "MACHIC", "PACHEL", "RACHIF", "RACHID", "RACHIS", "RACHIC", "MICHAL",
                 "ORCHESTR",
             ],
         ) || self.string_at(
             -3,
-            &[
+            pats![
                 "MELCH", "GLOCH", "TRACH", "TROCH", "BRACH", "SYNCH", "PSYCH", "STICH", "PULCH",
                 "EPOCH",
             ],
-        ) || (self.string_at(-3, &["TRICH"]) && !self.string_at(-5, &["OSTRICH"]))
+        ) || (self.string_at(-3, pats!["TRICH"]) && !self.string_at(-5, pats!["OSTRICH"]))
             || (self.string_at(
                 -2,
-                &[
+                pats![
                     "TYCH", "TOCH", "BUCH", "MOCH", "CICH", "DICH", "NUCH", "EICH", "LOCH",
                     "DOCH", "ZECH", "WYCH",
                 ],
-            ) && !(self.string_at(-4, &["INDOCHINA"]) || self.string_at(-2, &["BUCHON"])))
+            ) && !(self.string_at(-4, pats!["INDOCHINA"]) || self.string_at(-2, pats!["BUCHON"])))
             || ((self.idx == 1 || self.idx == 2)
-                && self.string_at(-1, &["OCHER", "ECHIN", "ECHID"]))
+                && self.string_at(-1, pats!["OCHER", "ECHIN", "ECHID"]))
             || self.string_at(
                 -4,
-                &[
+                pats![
                     "BRONCH", "STOICH", "STRYCH", "TELECH", "PLANCH", "CATECH", "MANICH",
                     "MALACH", "BIANCH", "DIDACH", "BRANCHIO", "BRANCHIF",
                 ],
             )
-            || self.string_start(&["ICHA", "ICHN"])
-            || (self.string_at(-1, &["ACHAB", "ACHAD", "ACHAN", "ACHAZ"])
-                && !self.string_at(-2, &["MACHADO", "LACHANC"]))
+            || self.string_start(pats!["ICHA", "ICHN"])
+            || (self.string_at(-1, pats!["ACHAB", "ACHAD", "ACHAN", "ACHAZ"])
+                && !self.string_at(-2, pats!["MACHADO", "LACHANC"]))
             || self.string_at(
                 -1,
-                &[
+                pats![
                     "ACHISH", "ACHILL", "ACHAIA", "ACHENE", "ACHAIAN", "ACHATES", "ACHIRAL",
                     "ACHERON", "ACHILLEA", "ACHIMAAS", "ACHILARY", "ACHELOUS", "ACHENIAL",
                     "ACHERNAR", "ACHALASIA", "ACHILLEAN", "ACHIMENES", "ACHIMELECH",
@@ -647,15 +724,15 @@ impl Metaphone3 {
                 ],
             )
             || // e.g. 'inchoate'
-            (self.idx == 2 && (self.string_start(&["INCHOA"])
+            (self.idx == 2 && (self.string_start(pats!["INCHOA"])
             // e.g. 'ischemia'
-            || self.string_start(&["ISCH"])))
+            || self.string_start(pats!["ISCH"])))
             || // e.g. 'ablimelech', 'antioch', 'pentateuch'
             (self.idx + 1 == self.last_idx
-                && self.string_at(-1, &["A", "O", "U", "E"])
-                && !(self.string_start(&["DEBAUCH"])
-                    || self.string_at(-2, &["MUCH", "SUCH", "KOCH"])
-                    || self.string_at(-5, &["OODRICH", "ALDRICH"])))
+                && self.string_at(-1, pats!["A", "O", "U", "E"])
+                && !(self.string_start(pats!["DEBAUCH"])
+                    || self.string_at(-2, pats!["MUCH", "SUCH", "KOCH"])
+                    || self.string_at(-5, pats!["OODRICH", "ALDRICH"])))
         {
             self.metaph_add_alt('K', 'X');
             self.idx += 1;
@@ -668,7 +745,7 @@ impl Metaphone3 {
     //Encodes reliably italian "-CCIA-"
     fn encode_ccia(&mut self) -> bool {
         //e.g., 'focaccia'
-        if self.string_at(1, &["CIA"]) {
+        if self.string_at(1, pats!["CIA"]) {
             self.metaph_add_alt('X', 'S');
             self.idx += 1;
             return true;
@@ -679,18 +756,18 @@ impl Metaphone3 {
 
     fn encode_cc(&mut self) -> bool {
         //double 'C', but not if e.g. 'McClellan'
-        if self.string_at(0, &["CC"]) && !(self.idx == 1 && self.in_buf[0] == b'M') {
+        if self.string_at(0, pats!["CC"]) && !(self.idx == 1 && self.in_buf[0] == b'M') {
             // exception
-            if self.string_at(-3, &["FLACCID"]) {
+            if self.string_at(-3, pats!["FLACCID"]) {
                 self.metaph_add('S');
                 self.advance_counter(2, 1);
                 return true;
             }
 
             //'bacci', 'bertucci', other italian
-            if self.string_at_end(2, &["I"])
-                || self.string_at(2, &["IO"])
-                || self.string_at_end(2, &["INO", "INI"])
+            if self.string_at_end(2, pats!["I"])
+                || self.string_at(2, pats!["IO"])
+                || self.string_at_end(2, pats!["INO", "INI"])
             {
                 self.metaph_add('X');
                 self.advance_counter(2, 1);
@@ -698,8 +775,8 @@ impl Metaphone3 {
             }
 
             //'accident', 'accede' 'succeed'
-            if self.string_at(2, &["I", "E", "Y"]) &&//except 'bellocchio','bacchus', 'soccer' get K
-            !(self.char_at(2, 'H') || self.string_at(-2, &["SOCCER"]))
+            if self.string_at(2, pats!["I", "E", "Y"]) &&//except 'bellocchio','bacchus', 'soccer' get K
+            !(self.char_at(2, 'H') || self.string_at(-2, pats!["SOCCER"]))
             {
                 self.metaph_add_str("KS", "KS");
                 self.advance_counter(2, 1);
@@ -715,16 +792,16 @@ impl Metaphone3 {
     }
 
     fn encode_ck_cg_cq(&mut self) -> bool {
-        if self.string_at(0, &["CK", "CG", "CQ"]) {
+        if self.string_at(0, pats!["CK", "CG", "CQ"]) {
             // eastern european spelling e.g. 'gorecki' == 'goresky'
-            if self.string_at_end(0, &["CKI", "CKY"]) && self.length > 6 {
+            if self.string_at_end(0, pats!["CKI", "CKY"]) && self.length > 6 {
                 self.metaph_add_str("K", "SK");
             } else {
                 self.metaph_add('K');
             }
             self.idx += 1; // skip the C
             // if there's a C[KGQ][KGQ] then skip that second one too
-            if self.string_at(1, &["K", "G", "Q"]) {
+            if self.string_at(1, pats!["K", "G", "Q"]) {
                 self.idx += 1;
             }
 
@@ -737,7 +814,7 @@ impl Metaphone3 {
     //Encode cases where "C" preceeds a front vowel such as "E", "I", or "Y".
     //These cases most likely => S or X
     fn encode_c_front_vowel(&mut self) -> bool {
-        if self.string_at(0, &["CI", "CE", "CY"]) {
+        if self.string_at(0, pats!["CI", "CE", "CY"]) {
             if self.encode_british_silent_ce()
                 || self.encode_ce()
                 || self.encode_ci()
@@ -757,7 +834,7 @@ impl Metaphone3 {
 
     fn encode_british_silent_ce(&mut self) -> bool {
         // english place names like e.g.'gloucester' pronounced glo-ster
-        if self.string_at_end(1, &["ESTER"]) || self.string_at(1, &["ESTERSHIRE"]) {
+        if self.string_at_end(1, pats!["ESTER"]) || self.string_at(1, pats!["ESTERSHIRE"]) {
             return true;
         }
 
@@ -766,12 +843,12 @@ impl Metaphone3 {
 
     fn encode_ce(&mut self) -> bool {
         // 'ocean', 'commercial', 'provincial', 'cello', 'fettucini', 'medici'
-        if (self.string_at(1, &["EAN"]) && self.is_vowel_at(-1))
-            || (self.string_at_end(-1, &["ACEA"]) && !self.string_start(&["PANACEA"])) // e.g. 'rosacea'
-            || self.string_at(1, &["ELLI", "ERTO", "EORL"]) // e.g. 'botticelli', 'concerto'
-            || self.string_at_end(-3, &["CROCE"]) // some italian names familiar to americans
-            || self.string_at(-3, &["DOLCE"])
-            || self.string_at_end(1, &["ELLO"])
+        if (self.string_at(1, pats!["EAN"]) && self.is_vowel_at(-1))
+            || (self.string_at_end(-1, pats!["ACEA"]) && !self.string_start(pats!["PANACEA"])) // e.g. 'rosacea'
+            || self.string_at(1, pats!["ELLI", "ERTO", "EORL"]) // e.g. 'botticelli', 'concerto'
+            || self.string_at_end(-3, pats!["CROCE"]) // some italian names familiar to americans
+            || self.string_at(-3, pats!["DOLCE"])
+            || self.string_at_end(1, pats!["ELLO"])
         // e.g. cello
         {
             self.metaph_add_alt('X', 'S');
@@ -785,49 +862,49 @@ impl Metaphone3 {
         // with consonant before C
         // e.g. 'fettucini', but exception for the americanized pronunciation of 'mancini'
 
-        if (self.string_at_end(1, &["INI"]) && !self.string_exact(&["MANCINI"]))
-            || self.string_at_end(-1, &["ICI"]) // e.g. 'medici'
-            || self.string_at(-1, &["RCIAL", "NCIAL", "RCIAN", "UCIUS"]) // e.g. "commercial', 'provincial', 'cistercian'
-            || self.string_at(-3, &["MARCIA"]) // special cases
-            || self.string_at(-2, &["ANCIENT"])
+        if (self.string_at_end(1, pats!["INI"]) && !self.string_exact(pats!["MANCINI"]))
+            || self.string_at_end(-1, pats!["ICI"]) // e.g. 'medici'
+            || self.string_at(-1, pats!["RCIAL", "NCIAL", "RCIAN", "UCIUS"]) // e.g. "commercial', 'provincial', 'cistercian'
+            || self.string_at(-3, pats!["MARCIA"]) // special cases
+            || self.string_at(-2, pats!["ANCIENT"])
         {
             self.metaph_add_alt('X', 'S');
             return true;
         }
 
         // exception
-        if self.string_at(-4, &["COERCION"]) {
+        if self.string_at(-4, pats!["COERCION"]) {
             self.metaph_add('J');
             return true;
         }
 
         // with vowel before C (or at beginning?)
-        if (self.string_at(0, &["CIO", "CIE", "CIA"]) && self.is_vowel_at(-1))
-            || self.string_at(1, &["IAO"])
+        if (self.string_at(0, pats!["CIO", "CIE", "CIA"]) && self.is_vowel_at(-1))
+            || self.string_at(1, pats!["IAO"])
         {
             if (self.string_at(
                 0,
-                &[
+                pats![
                     "CIAN", "CIAL", "CIAO", "CIES", "CIOL", "CION",
                 ],
-            ) || self.string_at(-3, &["GLACIER"]) // exception - "glacier" => 'X' but "spacier" = > 'S'
+            ) || self.string_at(-3, pats!["GLACIER"]) // exception - "glacier" => 'X' but "spacier" = > 'S'
                 || self.string_at(
                     0,
-                    &[
+                    pats![
                         "CIENT", "CIENC", "CIOUS", "CIATE", "CIATI", "CIATO", "CIABL", "CIARY",
                     ],
                 )
-                || self.string_at_end(0, &["CIA", "CIO", "CIAS", "CIOS"]))
-                && !(self.string_at(-4, &["ASSOCIATION"])
-                    || self.string_start(&["OCIE"])
+                || self.string_at_end(0, pats!["CIA", "CIO", "CIAS", "CIOS"]))
+                && !(self.string_at(-4, pats!["ASSOCIATION"])
+                    || self.string_start(pats!["OCIE"])
                     || // exceptions mostly because these names are usually from
                     // the spanish rather than the italian in america
-                    self.string_at(-2, &["LUCIO", "SOCIO", "SOCIE", "MACIAS", "LUCIANO", "HACIENDA"])
-                    || self.string_at(-3, &["GRACIE", "GRACIA", "MARCIANO"])
-                    || self.string_at(-4, &["PALACIO", "POLICIES", "FELICIANO"])
-                    || self.string_at(-5, &["MAURICIO"])
-                    || self.string_at(-6, &["ANDALUCIA"])
-                    || self.string_at(-7, &["ENCARNACION"]))
+                    self.string_at(-2, pats!["LUCIO", "SOCIO", "SOCIE", "MACIAS", "LUCIANO", "HACIENDA"])
+                    || self.string_at(-3, pats!["GRACIE", "GRACIA", "MARCIANO"])
+                    || self.string_at(-4, pats!["PALACIO", "POLICIES", "FELICIANO"])
+                    || self.string_at(-5, pats!["MAURICIO"])
+                    || self.string_at(-6, pats!["ANDALUCIA"])
+                    || self.string_at(-7, pats!["ENCARNACION"]))
             {
                 self.metaph_add_alt('X', 'S');
             } else {
@@ -841,7 +918,7 @@ impl Metaphone3 {
     }
 
     fn encode_latinate_suffixes(&mut self) -> bool {
-        if self.string_at(1, &["EOUS", "IOUS"]) {
+        if self.string_at(1, pats!["EOUS", "IOUS"]) {
             self.metaph_add_alt('X', 'S');
             return true;
         }
@@ -849,7 +926,7 @@ impl Metaphone3 {
     }
 
     fn encode_silent_c(&mut self) -> bool {
-        if self.string_at(1, &["T", "S"]) && self.string_start(&["INDICT", "TUCSON", "CONNECTICUT"])
+        if self.string_at(1, pats!["T", "S"]) && self.string_start(pats!["INDICT", "TUCSON", "CONNECTICUT"])
         {
             return true;
         }
@@ -860,8 +937,8 @@ impl Metaphone3 {
     // Encodes slavic spellings or transliterations
     // written as "-CZ-"
     fn encode_cz(&mut self) -> bool {
-        if self.string_at(1, &["Z"]) && !self.string_at(-1, &["ECZEMA"]) {
-            if self.string_at(0, &["CZAR"]) {
+        if self.string_at(1, pats!["Z"]) && !self.string_at(-1, pats!["ECZEMA"]) {
+            if self.string_at(0, pats!["CZAR"]) {
                 self.metaph_add('S');
             } else {
                 // otherwise most likely a czech word...
@@ -879,13 +956,13 @@ impl Metaphone3 {
         // encoding for "kovacs" so
         // that it matches "kovach"
 
-        if self.string_start(&["KOVACS"]) {
+        if self.string_start(pats!["KOVACS"]) {
             self.metaph_add_str("KS", "X");
             self.idx += 1;
             return true;
         }
 
-        if self.string_at_end(-1, &["ACS"]) && !self.string_at(-4, &["ISAACS"]) {
+        if self.string_at_end(-1, pats!["ACS"]) && !self.string_at(-4, pats!["ISAACS"]) {
             self.metaph_add('X');
             self.idx += 1;
             return true;
@@ -908,7 +985,7 @@ impl Metaphone3 {
         if self.encode_exact {
             // "final de-voicing" in this case
             // e.g. 'missed' == 'mist'
-            if self.string_at_end(-3, &["SSED"]) {
+            if self.string_at_end(-3, pats!["SSED"]) {
                 self.metaph_add('T');
             } else {
                 self.metaph_add('D');
@@ -920,13 +997,13 @@ impl Metaphone3 {
     }
 
     fn encode_dg(&mut self) -> bool {
-        if self.string_at(0, &["DG"]) {
+        if self.string_at(0, pats!["DG"]) {
             // excludes exceptions e.g. 'edgar',
             // or cases where 'g' is first letter of combining form
-            if self.string_at(2, &["A", "O"])
+            if self.string_at(2, pats!["A", "O"])
                 || self.string_at(
                     1,
-                    &[
+                    pats![
                         "GUN", "GUT", "GEAR", "GLAS", "GRIP", "GREN", "GILL", "GRAF", "GUARD",
                         "GUILT", "GRAVE", "GRASS", "GROUSE",
                     ],
@@ -947,7 +1024,7 @@ impl Metaphone3 {
 
     fn encode_dj(&mut self) -> bool {
         // e.g. "adjacent"
-        if self.string_at(0, &["DJ"]) {
+        if self.string_at(0, pats!["DJ"]) {
             self.metaph_add('J');
             self.idx += 1;
             return true;
@@ -957,14 +1034,14 @@ impl Metaphone3 {
 
     fn encode_dt_dd(&mut self) -> bool {
         // eat redundant 'T' or 'D'
-        if self.string_at(0, &["DT", "DD"]) {
-            if self.string_at(0, &["DTH"]) {
+        if self.string_at(0, pats!["DT", "DD"]) {
+            if self.string_at(0, pats!["DTH"]) {
                 self.metaph_add_exact_approx_alt("D0", "D0", "T0", "T0");
                 self.idx += 2;
             } else {
                 if self.encode_exact {
                     // devoice it
-                    if self.string_at(0, &["DT"]) {
+                    if self.string_at(0, pats!["DT"]) {
                         self.metaph_add('T');
                     } else {
                         self.metaph_add('D');
@@ -982,12 +1059,12 @@ impl Metaphone3 {
 
     fn encode_d_to_j(&mut self) -> bool {
         // e.g. "module", "adulate"
-        if (self.string_at(0, &["DUL"]) && self.is_vowel_at(-1) && self.is_vowel_at(3)) ||
+        if (self.string_at(0, pats!["DUL"]) && self.is_vowel_at(-1) && self.is_vowel_at(3)) ||
             // e.g. "soldier", "grandeur", "procedure"
-            self.string_at_end(-1, &["LDIER", "NDEUR", "EDURE", "RDURE"]) ||
-            self.string_at(-3, &["CORDIAL"]) ||
+            self.string_at_end(-1, pats!["LDIER", "NDEUR", "EDURE", "RDURE"]) ||
+            self.string_at(-3, pats!["CORDIAL"]) ||
             // e.g. "pendulum", "education"
-            self.string_at(-1, &["ADUA", "IDUA", "IDUU", "NDULA", "NDULU", "EDUCA"])
+            self.string_at(-1, pats!["ADUA", "IDUA", "IDUU", "NDULA", "NDULU", "EDUCA"])
         {
             self.metaph_add_exact_approx_alt("J", "D", "J", "T");
             self.advance_counter(1, 0);
@@ -998,7 +1075,7 @@ impl Metaphone3 {
 
     fn encode_dous(&mut self) -> bool {
         // e.g. "assiduous", "arduous"
-        if self.string_at(1, &["UOUS"]) {
+        if self.string_at(1, pats!["UOUS"]) {
             self.metaph_add_exact_approx_alt("J", "D", "J", "T");
             self.advance_counter(3, 0);
             return true;
@@ -1008,17 +1085,17 @@ impl Metaphone3 {
 
     fn encode_silent_d(&mut self) -> bool {
         // silent 'D' e.g. 'wednesday', 'handsome'
-        self.string_at(-2, &["WEDNESDAY"]) ||
-            self.string_at(-3, &["HANDKER", "HANDSOM", "WINDSOR"]) ||
+        self.string_at(-2, pats!["WEDNESDAY"]) ||
+            self.string_at(-3, pats!["HANDKER", "HANDSOM", "WINDSOR"]) ||
             // french silent D at end in words or names familiar to americans
-            self.string_end(&["PERNOD", "ARTAUD", "RENAUD", "RIMBAUD", "MICHAUD", "BICHAUD"])
+            self.string_end(pats!["PERNOD", "ARTAUD", "RENAUD", "RIMBAUD", "MICHAUD", "BICHAUD"])
     }
 
     fn encode_f(&mut self) {
         // Encode cases where "-FT-" => "T" is usually silent
         // e.g. 'often', 'soften'
         // This should really be covered under "T"!
-        if self.string_at(-1, &["OFTEN"]) {
+        if self.string_at(-1, pats!["OFTEN"]) {
             self.metaph_add_str("F", "FT");
             self.idx += 1;
             return;
@@ -1049,26 +1126,26 @@ impl Metaphone3 {
             return;
         }
 
-        if !self.string_at(-1, &["C", "K", "G", "Q"]) {
+        if !self.string_at(-1, pats!["C", "K", "G", "Q"]) {
             self.metaph_add_exact_approx('G', 'K');
         }
     }
 
     fn encode_silent_g_at_beginning(&mut self) -> bool {
-        self.string_at_start(0, &["GN"])
+        self.string_at_start(0, pats!["GN"])
     }
 
     fn encode_gg(&mut self) -> bool {
         if self.char_next_is('G') {
             // italian e.g, 'loggia', 'caraveggio', also 'suggest' and 'exaggerate'
-            if self.string_at(-1, &["AGGIA", "OGGIA", "AGGIO", "EGGIO", "EGGIA", "IGGIO"]) ||
+            if self.string_at(-1, pats!["AGGIA", "OGGIA", "AGGIO", "EGGIO", "EGGIA", "IGGIO"]) ||
                 // 'ruggiero' but not 'snuggies'
-                (self.string_at(-1, &["UGGIE"]) && !(self.idx + 3 == self.last_idx || self.idx + 4 == self.last_idx)) ||
-                self.string_at_end(-1, &["AGGI", "OGGI"]) ||
-                self.string_at(-2, &["SUGGES", "XAGGER", "REGGIE"])
+                (self.string_at(-1, pats!["UGGIE"]) && !(self.idx + 3 == self.last_idx || self.idx + 4 == self.last_idx)) ||
+                self.string_at_end(-1, pats!["AGGI", "OGGI"]) ||
+                self.string_at(-2, pats!["SUGGES", "XAGGER", "REGGIE"])
             {
                 // exception where "-GG-" => KJ
-                if self.string_at(-2, &["SUGGEST"]) {
+                if self.string_at(-2, pats!["SUGGEST"]) {
                     self.metaph_add_exact_approx('G', 'K');
                 }
                 self.metaph_add('J');
@@ -1119,7 +1196,7 @@ impl Metaphone3 {
         // e.g. 'burgher', 'bingham'
         if self.idx > 0 && !self.is_vowel_at(-1) &&
             // not e.g. 'greenhalgh'
-            !self.string_at_end(-3, &["HALGH"])
+            !self.string_at_end(-3, pats!["HALGH"])
         {
             self.metaph_add_exact_approx('G', 'K');
             self.idx += 1;
@@ -1144,7 +1221,7 @@ impl Metaphone3 {
 
     fn encode_gh_to_j(&mut self) -> bool {
         // e.g., 'greenhalgh', 'dunkenhalgh', english names
-        if self.string_at_end(-2, &["ALGH"]) {
+        if self.string_at_end(-2, pats!["ALGH"]) {
             self.metaph_add_alt('J', '\0');
             self.idx += 1;
             return true;
@@ -1155,8 +1232,8 @@ impl Metaphone3 {
     fn encode_gh_to_h(&mut self) -> bool {
         // special cases
         // e.g., 'donoghue', 'donaghy'
-        if (self.string_at(-4, &["DONO", "DONA"]) && self.is_vowel_at(2))
-            || self.string_at(-5, &["CALLAGHAN"])
+        if (self.string_at(-4, pats!["DONO", "DONA"]) && self.is_vowel_at(2))
+            || self.string_at(-5, pats!["CALLAGHAN"])
         {
             self.metaph_add('H');
             self.idx += 1;
@@ -1167,10 +1244,10 @@ impl Metaphone3 {
 
     fn encode_ught(&mut self) -> bool {
         // e.g. "ought", "aught", "daughter", "slaughter"
-        if self.string_at(-1, &["UGHT"]) {
-            if (self.string_at(-3, &["LAUGH"])
-                && !(self.string_at(-4, &["SLAUGHT"]) || self.string_at(-3, &["LAUGHTO"])))
-                || self.string_at(-4, &["DRAUGH"])
+        if self.string_at(-1, pats!["UGHT"]) {
+            if (self.string_at(-3, pats!["LAUGH"])
+                && !(self.string_at(-4, pats!["SLAUGHT"]) || self.string_at(-3, pats!["LAUGHTO"])))
+                || self.string_at(-4, pats!["DRAUGH"])
             {
                 self.metaph_add_str("FT", "FT");
             } else {
@@ -1185,7 +1262,7 @@ impl Metaphone3 {
 
     fn encode_gh_h_part_of_other_word(&mut self) -> bool {
         // if the 'H' is the beginning of another word or syllable
-        if self.string_at(1, &["HOUS", "HEAD", "HOLE", "HORN", "HARN"]) {
+        if self.string_at(1, pats!["HOUS", "HEAD", "HOLE", "HORN", "HARN"]) {
             self.metaph_add_exact_approx('G', 'K');
             self.idx += 1;
             return true;
@@ -1195,31 +1272,31 @@ impl Metaphone3 {
 
     fn encode_silent_gh(&mut self) -> bool {
         // Parker's rule (with some further refinements) - e.g., 'hugh'
-        if ((self.string_at(-2, &["B", "H", "D", "G", "L"]) ||
+        if ((self.string_at(-2, pats!["B", "H", "D", "G", "L"]) ||
             // e.g., 'bough'
-            (self.string_at(-3, &["B", "H", "D", "K", "W", "N", "P", "V"]) && !self.string_start(&["ENOUGH"])) ||
+            (self.string_at(-3, pats!["B", "H", "D", "K", "W", "N", "P", "V"]) && !self.string_start(pats!["ENOUGH"])) ||
             // e.g., 'broughton'
             // 'plough', 'slaugh'
-            self.string_at(-4, &["B", "H", "PL", "SL"]) ||
-            (self.idx > 0 && (self.char_at(-1, 'I') || self.string_start(&["PUGH"]) ||
+            self.string_at(-4, pats!["B", "H", "PL", "SL"]) ||
+            (self.idx > 0 && (self.char_at(-1, 'I') || self.string_start(pats!["PUGH"]) ||
                 // e.g. 'MCDONAGH', 'MURTAGH', 'CREAGH'
-                self.string_at_end(-1, &["AGH"]) || self.string_at(-4, &["GERAGH", "DRAUGH"]) ||
-                (self.string_at(-3, &["GAUGH", "GEOGH", "MAUGH"]) && !self.string_start(&["MCGAUGHEY"])) ||
+                self.string_at_end(-1, pats!["AGH"]) || self.string_at(-4, pats!["GERAGH", "DRAUGH"]) ||
+                (self.string_at(-3, pats!["GAUGH", "GEOGH", "MAUGH"]) && !self.string_start(pats!["MCGAUGHEY"])) ||
                 // exceptions to 'tough', 'rough', 'lough'
-                (self.string_at(-2, &["OUGH"]) && self.idx > 3 &&
-                 !self.string_at(-4, &["CCOUGH", "ENOUGH", "TROUGH", "CLOUGH"]))))) &&
+                (self.string_at(-2, pats!["OUGH"]) && self.idx > 3 &&
+                 !self.string_at(-4, pats!["CCOUGH", "ENOUGH", "TROUGH", "CLOUGH"]))))) &&
             // suffixes starting w/ vowel where "-GH-" is usually silent
-            (self.string_at(-3, &["VAUGH", "FEIGH", "LEIGH"]) ||
-                self.string_at(-2, &["HIGH", "TIGH"]) ||
+            (self.string_at(-3, pats!["VAUGH", "FEIGH", "LEIGH"]) ||
+                self.string_at(-2, pats!["HIGH", "TIGH"]) ||
                 self.idx + 1 == self.last_idx ||
-                (self.string_at_end(2, &["IE", "EY", "ES", "ER", "ED", "TY"]) &&
-                 !self.string_at(-5, &["GALLAGHER"])) ||
-                self.string_at_end(2, &["Y", "ING", "OUT", "ERTY"]) ||
-                (!self.is_vowel_at(2) || self.string_at(-3, &["GAUGH", "GEOGH", "MAUGH"]) ||
-                 self.string_at(-4, &["BROUGHAM"])))) &&
+                (self.string_at_end(2, pats!["IE", "EY", "ES", "ER", "ED", "TY"]) &&
+                 !self.string_at(-5, pats!["GALLAGHER"])) ||
+                self.string_at_end(2, pats!["Y", "ING", "OUT", "ERTY"]) ||
+                (!self.is_vowel_at(2) || self.string_at(-3, pats!["GAUGH", "GEOGH", "MAUGH"]) ||
+                 self.string_at(-4, pats!["BROUGHAM"])))) &&
             // exceptions where '-g-' pronounced
-            !(self.string_start(&["BALOGH", "SABAGH"]) || self.string_at(-2, &["BAGHDAD"]) ||
-                self.string_at(-3, &["WHIGH"]) || self.string_at(-5, &["SABBAGH", "AKHLAGH"]))
+            !(self.string_start(pats!["BALOGH", "SABAGH"]) || self.string_at(-2, pats!["BAGHDAD"]) ||
+                self.string_at(-3, pats!["WHIGH"]) || self.string_at(-5, pats!["SABBAGH", "AKHLAGH"]))
         {
             // silent - do nothing
             self.idx += 1;
@@ -1232,22 +1309,22 @@ impl Metaphone3 {
         let mut handled = false;
 
         // special case: 'hiccough' == 'hiccup'
-        if self.string_at(-6, &["HICCOUGH"]) {
+        if self.string_at(-6, pats!["HICCOUGH"]) {
             self.metaph_add('P');
             handled = true;
-        } else if self.string_start(&["LOUGH"]) {
+        } else if self.string_start(pats!["LOUGH"]) {
             // special case: 'lough' alt spelling for scots 'loch'
             self.metaph_add('K');
             handled = true;
-        } else if self.string_start(&["BALOGH"]) {
+        } else if self.string_start(pats!["BALOGH"]) {
             // hungarian
             self.metaph_add_exact_approx_alt("G", "", "K", "");
             handled = true;
-        } else if self.string_at(-3, &["LAUGHLIN", "COUGHLAN", "LOUGHLIN"]) {
+        } else if self.string_at(-3, pats!["LAUGHLIN", "COUGHLAN", "LOUGHLIN"]) {
             // "maclaughlin"
             self.metaph_add_alt('K', 'F');
             handled = true;
-        } else if self.string_at(-3, &["GOUGH"]) || self.string_at(-7, &["COLCLOUGH"]) {
+        } else if self.string_at(-3, pats!["GOUGH"]) || self.string_at(-7, pats!["COLCLOUGH"]) {
             self.metaph_add_alt('\0', 'F');
             handled = true;
         }
@@ -1270,8 +1347,8 @@ impl Metaphone3 {
         if self.idx > 2
             && self.char_at(-1, 'U')
             && self.is_vowel_at(-2)
-            && self.string_at(-3, &["C", "G", "L", "R", "T", "N", "S"])
-            && !self.string_at(-4, &["BREUGHEL", "FLAUGHER"])
+            && self.string_at(-3, pats!["C", "G", "L", "R", "T", "N", "S"])
+            && !self.string_at(-4, pats!["BREUGHEL", "FLAUGHER"])
         {
             self.metaph_add('F');
             self.idx += 1;
@@ -1282,15 +1359,15 @@ impl Metaphone3 {
 
     fn encode_silent_g(&mut self) -> bool {
         // e.g. "phlegm", "apothegm", "voigt"
-        if self.string_at_end(-1, &["EGM", "IGM", "AGM"])
-            || self.string_at_end(0, &["GT"])
-            || self.string_exact(&["HUGES"])
+        if self.string_at_end(-1, pats!["EGM", "IGM", "AGM"])
+            || self.string_at_end(0, pats!["GT"])
+            || self.string_exact(pats!["HUGES"])
         {
             return true;
         }
 
         // vietnamese names e.g. "Nguyen" but not "Ng"
-        if self.string_start(&["NG"]) && self.idx != self.last_idx {
+        if self.string_start(pats!["NG"]) && self.idx != self.last_idx {
             return true;
         }
         false
@@ -1301,25 +1378,25 @@ impl Metaphone3 {
             // 'align' 'sign', 'resign' but not 'resignation'
             // also 'impugn', 'impugnable', but not 'repugnant'
             if (self.idx > 1 &&
-                ((self.string_at(-1, &["I", "U", "E"]) ||
-                    self.string_at(-3, &["CHAGNON", "LORGNETTE"]) ||
-                    self.string_at(-2, &["COGNAC", "LAGNIAPPE"]) ||
-                    self.string_at(-4, &["BOLOGN"]) ||
-                    self.string_at(-5, &["COMPAGNIE"])) &&
+                ((self.string_at(-1, pats!["I", "U", "E"]) ||
+                    self.string_at(-3, pats!["CHAGNON", "LORGNETTE"]) ||
+                    self.string_at(-2, pats!["COGNAC", "LAGNIAPPE"]) ||
+                    self.string_at(-4, pats!["BOLOGN"]) ||
+                    self.string_at(-5, pats!["COMPAGNIE"])) &&
                     // Exceptions: following are cases where 'G' is pronounced
                     // in "assign" 'g' is silent, but not in "assignation"
-                    !(self.string_at(2, &["ATE", "ITY", "ATOR", "ATION"]) ||
-                        (self.string_at(2, &["AN", "AC", "IA", "UM"]) &&
-                         !(self.string_at(-3, &["POIGNANT"]) || self.string_at(-2, &["COGNAC"]))) ||
-                        self.string_start(&["SPIGNER", "STEGNER"]) ||
-                        self.string_exact(&["SIGNE"]) ||
-                        self.string_at(-2, &["LIGNI", "LIGNO", "REGNA", "DIGNI", "WEGNE", "TIGNE",
+                    !(self.string_at(2, pats!["ATE", "ITY", "ATOR", "ATION"]) ||
+                        (self.string_at(2, pats!["AN", "AC", "IA", "UM"]) &&
+                         !(self.string_at(-3, pats!["POIGNANT"]) || self.string_at(-2, pats!["COGNAC"]))) ||
+                        self.string_start(pats!["SPIGNER", "STEGNER"]) ||
+                        self.string_exact(pats!["SIGNE"]) ||
+                        self.string_at(-2, pats!["LIGNI", "LIGNO", "REGNA", "DIGNI", "WEGNE", "TIGNE",
                             "RIGNE", "REGNE", "TIGNO", "SIGNAL", "SIGNIF", "SIGNAT"]) ||
-                        self.string_at(-1, &["IGNIT"])) &&
-                    !self.string_at(-2, &["SIGNET", "LIGNEO"]))) ||
+                        self.string_at(-1, pats!["IGNIT"])) &&
+                    !self.string_at(-2, pats!["SIGNET", "LIGNEO"]))) ||
                 // not e.g. 'cagney', 'magna'
-                (self.string_at_end(0, &["GNE", "GNA"]) &&
-                 !self.string_at(-2, &["SIGNA", "MAGNA", "SIGNE"]))
+                (self.string_at_end(0, pats!["GNE", "GNA"]) &&
+                 !self.string_at(-2, pats!["SIGNA", "MAGNA", "SIGNE"]))
             {
                 self.metaph_add_exact_approx_alt("N", "GN", "N", "KN");
             } else {
@@ -1335,7 +1412,7 @@ impl Metaphone3 {
     fn encode_gl(&mut self) -> bool {
         // 'tagliaro', 'puglia' BUT add K in alternative
         // since americans sometimes do this
-        if self.string_at(1, &["LIA", "LIO", "LIE"]) && self.is_vowel_at(-1) {
+        if self.string_at(1, pats!["LIA", "LIO", "LIE"]) && self.is_vowel_at(-1) {
             self.metaph_add_exact_approx_alt("L", "GL", "L", "KL");
             self.idx += 1;
             return true;
@@ -1346,7 +1423,7 @@ impl Metaphone3 {
     fn encode_initial_g_front_vowel(&mut self) -> bool {
         if self.idx == 0 && self.front_vowel(1) {
             // special case "gila" as in "gila monster"
-            if self.string_exact(&["GILA"]) {
+            if self.string_exact(pats!["GILA"]) {
                 self.metaph_add('H');
             } else if self.initial_g_soft() {
                 self.metaph_add_exact_approx_alt("J", "G", "J", "K");
@@ -1364,10 +1441,10 @@ impl Metaphone3 {
     }
 
     fn initial_g_soft(&self) -> bool {
-        if (self.string_at(1, &["EL", "EM", "EN", "EO", "ER", "ES", "IA", "IN", "IO", "IP", "IU", "YM", "YN",
+        if (self.string_at(1, pats!["EL", "EM", "EN", "EO", "ER", "ES", "IA", "IN", "IO", "IP", "IU", "YM", "YN",
             "YP", "YR", "EE", "IRA", "IRO"]) &&
             // except for smaller set of cases where => K, e.g. "gerber"
-            !self.string_at(1, &["ELD", "ELT", "ERT", "INZ", "ERH", "ITE", "ERD", "ERL", "ERN", "INT",
+            !self.string_at(1, pats!["ELD", "ELT", "ERT", "INZ", "ERH", "ITE", "ERD", "ERL", "ERN", "INT",
                 "EES", "EEK", "ELB", "EER", "ERSH", "ERST", "INSB", "INGR", "EROW", "ERKE", "EREN",
                 "ELLER", "ERDIE", "ERBER", "ESUND", "ESNER", "INGKO", "INKGO",
                 "IPPER", "ESELL", "IPSON", "EEZER", "ERSON", "ELMAN",
@@ -1375,17 +1452,17 @@ impl Metaphone3 {
                 "YNAECOL", "YNECOLO", "ENTHNER", "ERAGHTY",
                 "INGERICH", "EOGHEGAN"]))
             || (self.is_vowel_at(1)
-                && (self.string_at(1, &["EE ", "EEW"])
-                    || (self.string_at(1, &["IGI", "IRA", "IBE", "AOL", "IDE", "IGL"])
-                        && !self.string_at(1, &["IDEON"]))
+                && (self.string_at(1, pats!["EE ", "EEW"])
+                    || (self.string_at(1, pats!["IGI", "IRA", "IBE", "AOL", "IDE", "IGL"])
+                        && !self.string_at(1, pats!["IDEON"]))
                     || self.string_at(
                         1,
-                        &[
+                        pats![
                             "ILES", "INGI", "ISEL", "IBBER", "IBBET", "IBLET", "IBRAN", "IGOLO",
                             "IRARD", "IGANT", "IRAFFE", "EEWHIZ", "ILLETTE", "IBRALTA",
                         ],
                     )
-                    || (self.string_at(1, &["INGER"]) && !self.string_at(1, &["INGERICH"]))))
+                    || (self.string_at(1, pats!["INGER"]) && !self.string_at(1, pats!["INGERICH"]))))
         {
             return true;
         }
@@ -1398,7 +1475,7 @@ impl Metaphone3 {
     }
 
     fn encode_nger(&mut self) -> bool {
-        if self.string_at(-1, &["NGER"]) {
+        if self.string_at(-1, pats!["NGER"]) {
             // default 'G' => J such as 'ranger', 'stranger', 'manger', 'messenger',
             // 'orangery', 'granger'
             // 'boulanger', 'challenger', 'danger', 'changer', 'harbinger', 'lounger',
@@ -1409,27 +1486,27 @@ impl Metaphone3 {
                 || self.root_or_inflections("LINGER")
                 || self.root_or_inflections("MALINGER")
                 || self.root_or_inflections("FINGER")
-                || (self.string_at(-3, &["HUNG", "FING", "BUNG", "WING", "RING", "DING", "ZENG", "ZING",
+                || (self.string_at(-3, pats!["HUNG", "FING", "BUNG", "WING", "RING", "DING", "ZENG", "ZING",
                     "JUNG", "LONG", "PING", "CONG", "MONG", "BANG", "GANG", "HANG", "LANG", "SANG", "SING",
                     "WANG", "ZANG"]) &&
                     // exceptions to above where 'G' => J
-                    !(self.string_at(-6, &["BOULANG", "SLESING", "KISSING", "DERRING", "BARRING", "PHALANGER"]) ||
-                        self.string_at(-8, &["SCHLESING"]) ||
-                        self.string_at(-5, &["SALING", "BELANG"]) ||
-                        self.string_at(-4, &["CHANG"])))
-                || self.string_at(-4, &["STING", "YOUNG"])
-                || self.string_at(-5, &["STRONG"])
-                || self.string_start(&["UNG", "ENG", "ING", "SENGER"])
-                || self.string_at(0, &["GERICH"])
-                || self.string_at(-2, &["ANGERLY", "ANGERBO", "INGERSO"])
-                || self.string_at(-3, &["WENGER", "MUNGER", "SONGER", "KINGER", "LINGERF"])
+                    !(self.string_at(-6, pats!["BOULANG", "SLESING", "KISSING", "DERRING", "BARRING", "PHALANGER"]) ||
+                        self.string_at(-8, pats!["SCHLESING"]) ||
+                        self.string_at(-5, pats!["SALING", "BELANG"]) ||
+                        self.string_at(-4, pats!["CHANG"])))
+                || self.string_at(-4, pats!["STING", "YOUNG"])
+                || self.string_at(-5, pats!["STRONG"])
+                || self.string_start(pats!["UNG", "ENG", "ING", "SENGER"])
+                || self.string_at(0, pats!["GERICH"])
+                || self.string_at(-2, pats!["ANGERLY", "ANGERBO", "INGERSO"])
+                || self.string_at(-3, pats!["WENGER", "MUNGER", "SONGER", "KINGER", "LINGERF"])
                 || self.string_at(
                     -4,
-                    &[
+                    pats![
                         "FLINGER", "SLINGER", "STANGER", "STENGER", "KLINGER", "CLINGER",
                     ],
                 )
-                || self.string_at(-5, &["SPRINGER", "SPRENGER"]))
+                || self.string_at(-5, pats!["SPRINGER", "SPRENGER"]))
             {
                 self.metaph_add_exact_approx_alt("J", "G", "J", "K");
             } else {
@@ -1443,33 +1520,33 @@ impl Metaphone3 {
     }
 
     fn encode_ger(&mut self) -> bool {
-        if self.idx > 0 && self.string_at(1, &["ER"]) {
+        if self.idx > 0 && self.string_at(1, pats!["ER"]) {
             // Exceptions to 'GE' where 'G' => K
             // e.g. "JAGER", "TIGER", "LIGER", "LAGER", "LUGER", "AUGER", "EAGER", "HAGER",
             // "SAGER"
             if ((self.idx == 2 && self.is_vowel_at(-1) && !self.is_vowel_at(-2) &&
-                !self.string_at(-2, &["PAGER", "WAGER", "NIGER", "ROGER", "LEGER", "CAGER"]) ||
-                self.string_at(-2, &["AUGER", "EAGER", "INGER", "YAGER"])) ||
-                self.string_at(-3, &["SEEGER", "JAEGER", "GEIGER", "KRUGER", "SAUGER", "BURGER",
+                !self.string_at(-2, pats!["PAGER", "WAGER", "NIGER", "ROGER", "LEGER", "CAGER"]) ||
+                self.string_at(-2, pats!["AUGER", "EAGER", "INGER", "YAGER"])) ||
+                self.string_at(-3, pats!["SEEGER", "JAEGER", "GEIGER", "KRUGER", "SAUGER", "BURGER",
                     "MEAGER", "MARGER", "RIEGER", "YAEGER", "STEGER", "PRAGER", "SWIGER", "YERGER", "TORGER",
                     "FERGER", "HILGER", "ZEIGER", "YARGER", "COWGER", "CREGER", "KROGER", "KREGER", "GRAGER",
                     "STIGER", "BERGER"]) ||
                 // 'berger' but not 'bergerac'
-                self.string_at_end(-3, &["BERGER"]) ||
-                self.string_at(-4, &["KREIGER", "KRUEGER", "METZGER", "KRIEGER", "KROEGER", "STEIGER",
+                self.string_at_end(-3, pats!["BERGER"]) ||
+                self.string_at(-4, pats!["KREIGER", "KRUEGER", "METZGER", "KRIEGER", "KROEGER", "STEIGER",
                     "DRAEGER", "BUERGER", "BOERGER", "FIBIGER"]) ||
                 // e.g. 'harshbarger', 'winebarger'
-                (self.string_at(-3, &["BARGER"]) && self.idx > 4) ||
+                (self.string_at(-3, pats!["BARGER"]) && self.idx > 4) ||
                 // e.g. 'weisgerber'
-                (self.string_at(0, &["GERBER"]) && self.idx > 0) ||
-                self.string_at(-5, &["SCHWAGER", "LYBARGER", "SPRENGER", "GALLAGER", "WILLIGER"]) ||
-                self.string_start(&["HARGER"]) ||
-                self.string_exact(&["AGER", "EGER"]) ||
-                self.string_at(-1, &["YGERNE"]) ||
-                self.string_at(-6, &["SCHWEIGER"]))
-                && !(self.string_at(-5, &["BELLIGEREN"])
-                    || self.string_start(&["MARGERY"])
-                    || self.string_at(-3, &["BERGERAC"]))
+                (self.string_at(0, pats!["GERBER"]) && self.idx > 0) ||
+                self.string_at(-5, pats!["SCHWAGER", "LYBARGER", "SPRENGER", "GALLAGER", "WILLIGER"]) ||
+                self.string_start(pats!["HARGER"]) ||
+                self.string_exact(pats!["AGER", "EGER"]) ||
+                self.string_at(-1, pats!["YGERNE"]) ||
+                self.string_at(-6, pats!["SCHWEIGER"]))
+                && !(self.string_at(-5, pats!["BELLIGEREN"])
+                    || self.string_start(pats!["MARGERY"])
+                    || self.string_at(-3, pats!["BERGERAC"]))
             {
                 if self.is_slavo_germanic() {
                     self.metaph_add_exact_approx('G', 'K');
@@ -1488,15 +1565,15 @@ impl Metaphone3 {
 
     fn encode_gel(&mut self) -> bool {
         // more likely to be "-GEL-" => JL
-        if self.string_at(1, &["EL"]) && self.idx > 0 {
+        if self.string_at(1, pats!["EL"]) && self.idx > 0 {
             // except for
             // "BAGEL", "HEGEL", "HUGEL", "KUGEL", "NAGEL", "VOGEL", "FOGEL", "PAGEL"
-            if (self.in_buf.len() == 5 && self.is_vowel_at(-1) && !self.is_vowel_at(-2) &&
-                !self.string_at(-2, &["NIGEL", "RIGEL"])) ||
+            if (self.length == 5 && self.is_vowel_at(-1) && !self.is_vowel_at(-2) &&
+                !self.string_at(-2, pats!["NIGEL", "RIGEL"])) ||
                 // or the following as combining forms
-                self.string_at(-2, &["ENGEL", "HEGEL", "NAGEL", "VOGEL"]) ||
-                self.string_at(-3, &["MANGEL", "WEIGEL", "FLUGEL", "RANGEL", "HAUGEN", "RIEGEL", "VOEGEL"]) ||
-                self.string_at(-4, &["SPEIGEL", "STEIGEL", "WRANGEL", "SPIEGEL", "DANEGELD"])
+                self.string_at(-2, pats!["ENGEL", "HEGEL", "NAGEL", "VOGEL"]) ||
+                self.string_at(-3, pats!["MANGEL", "WEIGEL", "FLUGEL", "RANGEL", "HAUGEN", "RIEGEL", "VOEGEL"]) ||
+                self.string_at(-4, pats!["SPEIGEL", "STEIGEL", "WRANGEL", "SPIEGEL", "DANEGELD"])
             {
                 if self.is_slavo_germanic() {
                     self.metaph_add_exact_approx('G', 'K');
@@ -1518,12 +1595,12 @@ impl Metaphone3 {
     // a 'J' sound, so check exceptions where it is pronounced 'G'
     fn encode_non_initial_g_front_vowel(&mut self) -> bool {
         // -gy-, gi-, ge-
-        if self.string_at(1, &["E", "I", "Y"]) {
+        if self.string_at(1, pats!["E", "I", "Y"]) {
             // '-ge' at end
             // almost always 'j' sound
-            if self.string_at_end(0, &["GE"]) {
+            if self.string_at_end(0, pats!["GE"]) {
                 // german names with hard g using GE at end
-                if self.string_start(&[
+                if self.string_start(pats![
                     "INGE", "LAGE", "HAGE", "LANGE", "SYNGE", "BENGE", "RUNGE", "HELGE", "BYRGE",
                     "BIRGE", "BERGE", "HAUGE", "RENEGE", "STONGE", "STANGE", "PRANGE", "KRESGE",
                 ]) {
@@ -1539,7 +1616,7 @@ impl Metaphone3 {
                 if self.internal_hard_g() {
                     // don't encode KG or KK if e.g. "mcgill"
                     // todo: should this be !MAC as well?
-                    if !self.string_at_start(-2, &["MC"]) || self.string_at_start(-3, &["MAC"]) {
+                    if !self.string_at_start(-2, pats!["MC"]) || self.string_at_start(-3, pats!["MAC"]) {
                         if self.is_slavo_germanic() {
                             self.metaph_add_exact_approx('G', 'K');
                         } else {
@@ -1573,17 +1650,17 @@ impl Metaphone3 {
     }
 
     fn internal_hard_ng(&self) -> bool {
-        if (self.string_at(-3, &["DANG", "FANG", "SING"]) && !self.string_at(-5, &["DISINGEN"]))
-            || self.string_start(&["INGEB", "ENGEB"])
-            || (self.string_at(-3, &["RING", "WING", "HANG", "LONG"])
-                && !(self.string_at(-4, &["CRING", "FRING", "ORANG", "TWING", "CHANG", "PHANG"]) ||
-                    self.string_at(-5, &["SYRING"]) ||
-                    self.string_at(-3, &["RINGENC", "RINGENT", "LONGITU", "LONGEVI"]) ||
+        if (self.string_at(-3, pats!["DANG", "FANG", "SING"]) && !self.string_at(-5, pats!["DISINGEN"]))
+            || self.string_start(pats!["INGEB", "ENGEB"])
+            || (self.string_at(-3, pats!["RING", "WING", "HANG", "LONG"])
+                && !(self.string_at(-4, pats!["CRING", "FRING", "ORANG", "TWING", "CHANG", "PHANG"]) ||
+                    self.string_at(-5, pats!["SYRING"]) ||
+                    self.string_at(-3, pats!["RINGENC", "RINGENT", "LONGITU", "LONGEVI"]) ||
                     // e.g. 'longino', 'mastrangelo'
-                    self.string_at_end(0, &["GELO", "GINO"])))
-            || (self.string_at(-1, &["NGY"])
-                && !(self.string_at(-3, &["RANGY", "MANGY", "MINGY"])
-                    || self.string_at(-4, &["SPONGY", "STINGY"])))
+                    self.string_at_end(0, pats!["GELO", "GINO"])))
+            || (self.string_at(-1, pats!["NGY"])
+                && !(self.string_at(-3, pats!["RANGY", "MANGY", "MINGY"])
+                    || self.string_at(-4, pats!["SPONGY", "STINGY"])))
         {
             return true;
         }
@@ -1594,25 +1671,25 @@ impl Metaphone3 {
     fn internal_hard_gen_gin_get_git(&self) -> bool {
         if (self.string_at(
             -3,
-            &[
+            pats![
                 "FORGET", "TARGET", "MARGIT", "MARGET", "TURGEN", "BERGEN", "MORGEN", "JORGEN",
                 "HAUGEN", "JERGEN", "JURGEN", "LINGEN", "BORGEN", "LANGEN", "KLAGEN", "STIGER",
                 "BERGER",
             ],
-        ) && !self.string_at(0, &["GENETIC", "GENESIS"])
-            && !self.string_at(-4, &["PLANGENT"]))
-            || self.string_at_end(-3, &["BERGIN", "FEAGIN", "DURGIN"])
-            || (self.string_at(-2, &["ENGEN"]) && !self.string_at(3, &["DER", "ETI", "ESI"]))
-            || self.string_at(-4, &["JUERGEN"])
-            || self.string_start(&["NAGIN", "MAGIN", "HAGIN"])
-            || self.string_exact(&["ENGIN", "DEGEN", "LAGEN", "MAGEN", "NAGIN"])
+        ) && !self.string_at(0, pats!["GENETIC", "GENESIS"])
+            && !self.string_at(-4, pats!["PLANGENT"]))
+            || self.string_at_end(-3, pats!["BERGIN", "FEAGIN", "DURGIN"])
+            || (self.string_at(-2, pats!["ENGEN"]) && !self.string_at(3, pats!["DER", "ETI", "ESI"]))
+            || self.string_at(-4, pats!["JUERGEN"])
+            || self.string_start(pats!["NAGIN", "MAGIN", "HAGIN"])
+            || self.string_exact(pats!["ENGIN", "DEGEN", "LAGEN", "MAGEN", "NAGIN"])
             || (self.string_at(
                 -2,
-                &[
+                pats![
                     "BEGET", "BEGIN", "HAGEN", "FAGIN", "BOGEN", "WIGIN", "NTGEN", "EIGEN",
                     "WEGEN", "WAGEN",
                 ],
-            ) && !self.string_at(-5, &["OSPHAGEN"]))
+            ) && !self.string_at(-5, pats!["OSPHAGEN"]))
         {
             return true;
         }
@@ -1620,27 +1697,27 @@ impl Metaphone3 {
     }
 
     fn internal_hard_g_open_syllable(&self) -> bool {
-        self.string_at(1, &["EYE"])
-            || self.string_at(-2, &["FOGY", "POGY", "YOGI", "MAGEE", "MCGEE", "HAGIO"])
-            || self.string_at(-1, &["RGEY", "OGEY"])
-            || self.string_at(-3, &["HOAGY", "STOGY", "PORGY"])
-            || self.string_at(-5, &["CARNEGIE"])
-            || self.string_at_end(-1, &["OGEY", "OGIE"])
+        self.string_at(1, pats!["EYE"])
+            || self.string_at(-2, pats!["FOGY", "POGY", "YOGI", "MAGEE", "MCGEE", "HAGIO"])
+            || self.string_at(-1, pats!["RGEY", "OGEY"])
+            || self.string_at(-3, pats!["HOAGY", "STOGY", "PORGY"])
+            || self.string_at(-5, pats!["CARNEGIE"])
+            || self.string_at_end(-1, pats!["OGEY", "OGIE"])
     }
 
     fn internal_hard_g_other(&self) -> bool {
-        if (self.string_at(0, &["GETH", "GEAR", "GEIS", "GIRL", "GIVI", "GIVE", "GIFT", "GIRD", "GIRT", "GILV",
-            "GILD", "GELD"]) && !self.string_at(-3, &["GINGIV"])) ||
+        if (self.string_at(0, pats!["GETH", "GEAR", "GEIS", "GIRL", "GIVI", "GIVE", "GIFT", "GIRD", "GIRT", "GILV",
+            "GILD", "GELD"]) && !self.string_at(-3, pats!["GINGIV"])) ||
             // "gish" but not "largish"
-            (self.string_at(1, &["ISH"]) && self.idx > 0 && !self.string_start(&["LARG"])) ||
-            (self.string_at(-2, &["MAGED", "MEGID"]) && self.idx + 2 != self.last_idx) ||
-            self.string_at(0, &["GEZ"]) ||
-            self.string_start(&["WEGE", "HAGE", "VOEGE", "BERGE", "HELGE", "INGEBORG", "CORREGIDOR"]) ||
-            (self.string_at_end(-2, &["ONGEST", "UNGEST"]) && !self.string_at(-3, &["CONGEST"])) ||
-            self.string_exact(&["ENGE", "BOGY"]) ||
-            self.string_at(0, &["GIBBON"]) ||
-            (self.string_at(0, &["GILL"]) && (self.idx + 3 == self.last_idx || self.idx + 4 == self.last_idx) &&
-             !self.string_start(&["STURGILL"]))
+            (self.string_at(1, pats!["ISH"]) && self.idx > 0 && !self.string_start(pats!["LARG"])) ||
+            (self.string_at(-2, pats!["MAGED", "MEGID"]) && self.idx + 2 != self.last_idx) ||
+            self.string_at(0, pats!["GEZ"]) ||
+            self.string_start(pats!["WEGE", "HAGE", "VOEGE", "BERGE", "HELGE", "INGEBORG", "CORREGIDOR"]) ||
+            (self.string_at_end(-2, pats!["ONGEST", "UNGEST"]) && !self.string_at(-3, pats!["CONGEST"])) ||
+            self.string_exact(pats!["ENGE", "BOGY"]) ||
+            self.string_at(0, pats!["GIBBON"]) ||
+            (self.string_at(0, pats!["GILL"]) && (self.idx + 3 == self.last_idx || self.idx + 4 == self.last_idx) &&
+             !self.string_start(pats!["STURGILL"]))
         {
             return true;
         }
@@ -1651,9 +1728,9 @@ impl Metaphone3 {
     fn encode_ga_to_j(&mut self) -> bool {
         // 'margary', 'margarine'
         // but not in spanish forms such as "margarita"
-        if (self.string_at(-3, &["MARGARY", "MARGARI"]) && !self.string_at(-3, &["MARGARIT"]))
-            || self.string_start(&["GAOL"])
-            || self.string_at(-2, &["ALGAE"])
+        if (self.string_at(-3, pats!["MARGARY", "MARGARI"]) && !self.string_at(-3, pats!["MARGARIT"]))
+            || self.string_start(pats!["GAOL"])
+            || self.string_at(-2, pats!["ALGAE"])
         {
             self.metaph_add_exact_approx_alt("J", "G", "J", "K");
             self.advance_counter(1, 0);
@@ -1677,10 +1754,10 @@ impl Metaphone3 {
 
     fn encode_initial_silent_h(&mut self) -> bool {
         // 'hour', 'herb', 'heir', 'honor'
-        if self.string_at(1, &["OUR", "ERB", "EIR", "ONOR", "ONOUR", "ONEST"]) {
+        if self.string_at(1, pats!["OUR", "ERB", "EIR", "ONOR", "ONOUR", "ONEST"]) {
             // british pronounce H in this word
             // americans give it 'H' for the name, no 'H' for the plant
-            if self.string_at_start(0, &["HERB"]) {
+            if self.string_at_start(0, pats!["HERB"]) {
                 if self.encode_vowels {
                     self.metaph_add_str("HA", "A");
                 } else {
@@ -1700,7 +1777,7 @@ impl Metaphone3 {
 
     fn encode_initial_hs(&mut self) -> bool {
         // old chinese pinyin transliteration e.g., 'HSIAO'
-        if self.string_at_start(0, &["HS"]) {
+        if self.string_at_start(0, pats!["HS"]) {
             self.metaph_add('X');
             self.idx += 1;
             return true;
@@ -1710,7 +1787,7 @@ impl Metaphone3 {
 
     fn encode_initial_hu_hw(&mut self) -> bool {
         // spanish spellings and chinese pinyin transliteration
-        if self.string_start(&["HUA", "HUE", "HWA"]) && !self.string_at(0, &["HUEY"]) {
+        if self.string_start(pats!["HUA", "HUE", "HWA"]) && !self.string_at(0, pats!["HUEY"]) {
             self.metaph_add('A');
 
             if !self.encode_vowels {
@@ -1734,13 +1811,13 @@ impl Metaphone3 {
     fn encode_non_initial_silent_h(&mut self) -> bool {
         if self.string_at(
             -2,
-            &[
+            pats![
                 "NIHIL", "VEHEM", "LOHEN", "NEHEM", "MAHON", "MAHAN", "COHEN", "GAHAN",
             ],
         ) || self.string_at(
             -3,
-            &["TOUHY", "GRAHAM", "PROHIB", "FRAHER", "TOOHEY", "TOUHEY"],
-        ) || self.string_start(&["CHIHUAHUA"])
+            pats!["TOUHY", "GRAHAM", "PROHIB", "FRAHER", "TOOHEY", "TOUHEY"],
+        ) || self.string_start(pats!["CHIHUAHUA"])
         {
             if self.encode_vowels {
                 self.idx += 1;
@@ -1791,35 +1868,35 @@ impl Metaphone3 {
 
     fn encode_spanish_j(&mut self) -> bool {
         // Obvious spanish, e.g. "jose", "san jacinto"
-        if (self.string_at(1, &["UAN", "ACI", "ALI", "EFE", "ICA", "IME", "OAQ", "UAR"])
-            && !self.string_at(0, &["JIMERSON", "JIMERSEN"]))
-            || self.string_at_end(1, &["OSE"])
+        if (self.string_at(1, pats!["UAN", "ACI", "ALI", "EFE", "ICA", "IME", "OAQ", "UAR"])
+            && !self.string_at(0, pats!["JIMERSON", "JIMERSEN"]))
+            || self.string_at_end(1, pats!["OSE"])
             || self.string_at(
                 1,
-                &["EREZ", "UNTA", "AIME", "AVIE", "AVIA", "IMINEZ", "ARAMIL"],
+                pats!["EREZ", "UNTA", "AIME", "AVIE", "AVIA", "IMINEZ", "ARAMIL"],
             )
-            || self.string_at_end(-2, &["MEJIA"])
+            || self.string_at_end(-2, pats!["MEJIA"])
             || self.string_at(
                 -2,
-                &[
+                pats![
                     "TEJED", "TEJAD", "LUJAN", "FAJAR", "BEJAR", "BOJOR", "CAJIG", "DEJAS",
                     "DUJAR", "DUJAN", "MIJAR", "MEJOR", "NAJAR", "NOJOS", "RAJED", "RIJAL",
                     "REJON", "TEJAN", "UIJAN",
                 ],
             )
-            || self.string_at(-3, &["ALEJANDR", "GUAJARDO", "TRUJILLO"])
-            || (self.string_at(-2, &["RAJAS"]) && self.idx > 2)
-            || (self.string_at(-2, &["MEJIA"]) && !self.string_at(-2, &["MEJIAN"]))
-            || self.string_at(-1, &["OJEDA"])
-            || self.string_at(-3, &["LEIJA", "MINJA", "VIAJES", "GRAJAL"])
-            || self.string_at(0, &["JAUREGUI"])
-            || self.string_at(-4, &["HINOJOSA"])
-            || self.string_start(&["SAN "])
+            || self.string_at(-3, pats!["ALEJANDR", "GUAJARDO", "TRUJILLO"])
+            || (self.string_at(-2, pats!["RAJAS"]) && self.idx > 2)
+            || (self.string_at(-2, pats!["MEJIA"]) && !self.string_at(-2, pats!["MEJIAN"]))
+            || self.string_at(-1, pats!["OJEDA"])
+            || self.string_at(-3, pats!["LEIJA", "MINJA", "VIAJES", "GRAJAL"])
+            || self.string_at(0, pats!["JAUREGUI"])
+            || self.string_at(-4, pats!["HINOJOSA"])
+            || self.string_start(pats!["SAN "])
             || ((self.idx + 1 == self.last_idx)
                 && self.char_at(1, 'O')
-                && !self.string_start(&["TOJO", "BANJO", "MARYJO"]))
+                && !self.string_start(pats!["TOJO", "BANJO", "MARYJO"]))
         {
-            if !(self.string_at(0, &["JUAN"]) || self.string_at(0, &["JOAQ"])) {
+            if !(self.string_at(0, pats!["JUAN"]) || self.string_at(0, pats!["JOAQ"])) {
                 self.metaph_add('H');
             } else if self.idx == 0 {
                 self.metaph_add('A');
@@ -1829,8 +1906,8 @@ impl Metaphone3 {
         }
 
         // Jorge gets 2nd HARHA, also JULIO, JESUS
-        if self.string_at(1, &["ORGE", "ULIO", "ESUS"]) && !self.string_start(&["JORGEN"]) {
-            if self.string_at_end(1, &["ORGE"]) {
+        if self.string_at(1, pats!["ORGE", "ULIO", "ESUS"]) && !self.string_start(pats!["JORGEN"]) {
+            if self.string_at_end(1, pats!["ORGE"]) {
                 if self.encode_vowels {
                     self.metaph_add_str("JARJ", "HARHA");
                 } else {
@@ -1848,9 +1925,9 @@ impl Metaphone3 {
     }
 
     fn encode_german_j(&mut self) -> bool {
-        if self.string_at(1, &["AH", "UGO"])
-            || self.string_exact(&["JOHANN"])
-            || (self.string_at(1, &["UNG"]) && !self.char_at(4, 'L'))
+        if self.string_at(1, pats!["AH", "UGO"])
+            || self.string_exact(pats!["JOHANN"])
+            || (self.string_at(1, pats!["UNG"]) && !self.char_at(4, 'L'))
         {
             self.metaph_add('A');
             self.advance_counter(1, 0);
@@ -1860,7 +1937,7 @@ impl Metaphone3 {
     }
 
     fn encode_spanish_oj_uj(&mut self) -> bool {
-        if self.string_at(1, &["OJOBA", "UJUY"]) {
+        if self.string_at(1, pats!["OJOBA", "UJUY"]) {
             if self.encode_vowels {
                 self.metaph_add_str("HAH", "HAH");
             } else {
@@ -1900,19 +1977,19 @@ impl Metaphone3 {
         // Spanish forms e.g. "brujo", "badajoz"
         if self.string_at_start(
             -2,
-            &["BOJA", "BAJA", "BEJA", "BOJO", "MOJA", "MOJI", "MEJI"],
+            pats!["BOJA", "BAJA", "BEJA", "BOJO", "MOJA", "MOJI", "MEJI"],
         ) || self.string_at_start(
             -3,
-            &[
+            pats![
                 "FRIJO", "BRUJO", "BRUJA", "GRAJE", "GRIJA", "LEIJA", "QUIJA",
             ],
         ) || self.string_at_end(
             -1,
-            &[
+            pats![
                 "AJOS", "EJOS", "OJAS", "OJOS", "UJON", "AJOZ", "AJAL", "UJAR", "EJON", "EJAN",
                 "AJARA",
             ],
-        ) || (self.string_at_end(-1, &["OJA", "EJA"]) && !self.string_start(&["DEJA"]))
+        ) || (self.string_at_end(-1, pats!["OJA", "EJA"]) && !self.string_start(pats!["DEJA"]))
         {
             self.metaph_add('H');
             self.advance_counter(1, 0);
@@ -1922,14 +1999,14 @@ impl Metaphone3 {
     }
 
     fn encode_j_as_vowel(&mut self) -> bool {
-        if self.string_at(0, &["JEWSK"]) {
+        if self.string_at(0, pats!["JEWSK"]) {
             self.metaph_add_alt('J', '\0'); // J in primary only, nothing in secondary
             return true;
         }
 
         // e.g. "stijl", "sejm"
-        if (self.string_at(1, &["L", "T", "K", "S", "N", "M"]) && !self.string_at(2, &["A"]))
-            || self.string_start(&[
+        if (self.string_at(1, pats!["L", "T", "K", "S", "N", "M"]) && !self.string_at(2, pats!["A"]))
+            || self.string_start(pats![
                 "FJ",
                 "WOJ",
                 "LJUB",
@@ -1938,8 +2015,8 @@ impl Metaphone3 {
                 "HALLELUJA",
                 "LJUBLJANA",
             ])
-            || self.string_at(0, &["JAVIK", "JEVIC"])
-            || self.string_exact(&["SONJA", "TANJA", "TONJA"])
+            || self.string_at(0, pats!["JAVIK", "JEVIC"])
+            || self.string_exact(pats!["SONJA", "TANJA", "TONJA"])
         {
             return true;
         }
@@ -1948,7 +2025,7 @@ impl Metaphone3 {
 
     fn names_beginning_with_j_that_get_alt_y(&self) -> bool {
         // Full list from Go - checking if name starts with J and matches common names
-        self.string_start(&[
+        self.string_start(pats![
             "JAN",
             "JON",
             "JIN",
@@ -2236,15 +2313,15 @@ impl Metaphone3 {
 
     fn encode_silent_k(&mut self) -> bool {
         if self.idx == 0
-            && self.string_start(&["KN"])
-            && !self.string_at(2, &["ISH", "ESSET", "IEVEL"])
+            && self.string_start(pats!["KN"])
+            && !self.string_at(2, pats!["ISH", "ESSET", "IEVEL"])
         {
             return true;
         }
 
         // e.g. "know", "knit", "knob"
-        if (self.string_at(1, &["NOW", "NIT", "NOT", "NOB"]) && !self.string_start(&["BANKNOTE"]))
-            || self.string_at(1, &["NOCK", "NUCK", "NIFE", "NACK", "NIGHT"])
+        if (self.string_at(1, pats!["NOW", "NIT", "NOT", "NOB"]) && !self.string_start(pats!["BANKNOTE"]))
+            || self.string_at(1, pats!["NOCK", "NUCK", "NIFE", "NACK", "NIGHT"])
         {
             // N already encoded before
             // e.g. "penknife"
@@ -2288,14 +2365,14 @@ impl Metaphone3 {
     // the L
     fn interpolate_vowel_when_cons_l_at_end(&mut self) {
         // e.g. "ertl", "vogl"
-        if self.encode_vowels && self.string_at_end(-1, &["DL", "GL", "TL"]) {
+        if self.encode_vowels && self.string_at_end(-1, pats!["DL", "GL", "TL"]) {
             self.metaph_add('A');
         }
     }
 
     fn encode_lely_to_l(&mut self) -> bool {
         // e.g. "agilely", "docilely"
-        if self.string_at_end(-1, &["ILELY"]) {
+        if self.string_at_end(-1, pats!["ILELY"]) {
             self.metaph_add('L');
             self.idx += 2;
             return true;
@@ -2304,7 +2381,7 @@ impl Metaphone3 {
     }
 
     fn encode_colonel(&mut self) -> bool {
-        if self.string_at(-2, &["COLONEL"]) {
+        if self.string_at(-2, pats!["COLONEL"]) {
             self.metaph_add('R');
             self.idx += 1;
             return true;
@@ -2315,11 +2392,11 @@ impl Metaphone3 {
     fn encode_french_ault(&mut self) -> bool {
         // e.g. "renault" and "foucault", well known to americans, but not "fault"
         if self.idx > 3
-            && (self.string_at(-3, &["RAULT", "NAULT", "BAULT", "SAULT", "GAULT", "CAULT"])
-                || self.string_at(-4, &["REAULT", "RIAULT", "NEAULT", "BEAULT"]))
+            && (self.string_at(-3, pats!["RAULT", "NAULT", "BAULT", "SAULT", "GAULT", "CAULT"])
+                || self.string_at(-4, pats!["REAULT", "RIAULT", "NEAULT", "BEAULT"]))
             && !(self.root_or_inflections("ASSAULT")
-                || self.string_at(-8, &["SOMERSAULT"])
-                || self.string_at(-9, &["SUMMERSAULT"]))
+                || self.string_at(-8, pats!["SOMERSAULT"])
+                || self.string_at(-9, pats!["SUMMERSAULT"]))
         {
             self.idx += 1;
             return true;
@@ -2330,7 +2407,7 @@ impl Metaphone3 {
 
     fn encode_french_euil(&mut self) -> bool {
         // e.g. "auteuil"
-        if self.string_at_end(-3, &["EUIL"]) {
+        if self.string_at_end(-3, pats!["EUIL"]) {
             return true;
         }
         false
@@ -2338,7 +2415,7 @@ impl Metaphone3 {
 
     fn encode_french_oulx(&mut self) -> bool {
         // e.g. "proulx"
-        if self.string_at_end(-2, &["OULX"]) {
+        if self.string_at_end(-2, pats!["OULX"]) {
             self.idx += 1;
             return true;
         }
@@ -2346,17 +2423,17 @@ impl Metaphone3 {
     }
 
     fn encode_silent_l_in_lm(&mut self) -> bool {
-        if self.string_at(0, &["LM", "LN"]) {
+        if self.string_at(0, pats!["LM", "LN"]) {
             // e.g. "lincoln", "holmes", "psalm", "salmon"
-            if (self.string_at(-2, &["COLN", "CALM", "BALM", "MALM", "PALM"])
-                || self.string_at_end(-1, &["OLM"])
-                || self.string_at(-3, &["PSALM", "QUALM"])
-                || self.string_at(-2, &["SALMON", "HOLMES"])
-                || self.string_at(-1, &["ALMOND"])
-                || self.string_at_start(-1, &["ALMS"]))
-                && (!self.string_at(2, &["A"])
-                    && !self.string_at(-2, &["BALMO", "PALMER", "PALMOR", "BALMER"])
-                    && !self.string_at(-3, &["THALM"]))
+            if (self.string_at(-2, pats!["COLN", "CALM", "BALM", "MALM", "PALM"])
+                || self.string_at_end(-1, pats!["OLM"])
+                || self.string_at(-3, pats!["PSALM", "QUALM"])
+                || self.string_at(-2, pats!["SALMON", "HOLMES"])
+                || self.string_at(-1, pats!["ALMOND"])
+                || self.string_at_start(-1, pats!["ALMS"]))
+                && (!self.string_at(2, pats!["A"])
+                    && !self.string_at(-2, pats!["BALMO", "PALMER", "PALMOR", "BALMER"])
+                    && !self.string_at(-3, pats!["THALM"]))
             {
                 // silent - do nothing
             } else {
@@ -2372,19 +2449,19 @@ impl Metaphone3 {
     fn encode_silent_l_in_lk_lv(&mut self) -> bool {
         if (self.string_at(
             -2,
-            &[
+            pats![
                 "WALK", "YOLK", "FOLK", "HALF", "TALK", "CALF", "BALK", "CALK",
             ],
-        ) || (self.string_at(-2, &["POLK", "HALV", "SALVE", "CALVE", "SOLDER"])
+        ) || (self.string_at(-2, pats!["POLK", "HALV", "SALVE", "CALVE", "SOLDER"])
             && !self.string_at(
                 -2,
-                &["POLKA", "PALKO", "HALVA", "HALVO", "SALVER", "CALVER"],
+                pats!["POLKA", "PALKO", "HALVA", "HALVO", "SALVER", "CALVER"],
             ))
-            || (self.string_at(-3, &["CAULK", "CHALK", "BAULK", "FAULK"])
-                && !self.string_at(-4, &["SCHALK"])))
-            && !self.string_at(-5, &["GONSALVES", "GONCALVES"])
-            && !self.string_at(-2, &["BALKAN", "TALKAL"])
-            && !self.string_at(-3, &["PAULK", "CHALF"])
+            || (self.string_at(-3, pats!["CAULK", "CHALK", "BAULK", "FAULK"])
+                && !self.string_at(-4, pats!["SCHALK"])))
+            && !self.string_at(-5, pats!["GONSALVES", "GONCALVES"])
+            && !self.string_at(-2, pats!["BALKAN", "TALKAL"])
+            && !self.string_at(-3, pats!["PAULK", "CHALF"])
         {
             return true;
         }
@@ -2394,8 +2471,8 @@ impl Metaphone3 {
 
     fn encode_silent_l_in_ould(&mut self) -> bool {
         // 'would', 'could'
-        if self.string_at(-3, &["WOULD", "COULD"])
-            || (self.string_at(-4, &["SHOULD"]) && !self.string_at(-4, &["SHOULDER"]))
+        if self.string_at(-3, pats!["WOULD", "COULD"])
+            || (self.string_at(-4, pats!["SHOULD"]) && !self.string_at(-4, pats!["SHOULDER"]))
         {
             self.metaph_add_exact_approx('D', 'T');
             self.idx += 1;
@@ -2407,17 +2484,17 @@ impl Metaphone3 {
     // Encode "-ILLA-" and "-ILLE-" in spanish and french contexts where americans
     // know to pronounce it as a 'Y'
     fn encode_ll_as_vowel_special_cases(&mut self) -> bool {
-        if self.string_at(-5, &["TORTILLA"]) || self.string_at(-8, &["RATATOUILLE"]) ||
+        if self.string_at(-5, pats!["TORTILLA"]) || self.string_at(-8, pats!["RATATOUILLE"]) ||
             // e.g. 'guillermo', "veillard"
-            (self.string_start(&["GUILL", "VEILL", "GAILL"]) &&
+            (self.string_start(pats!["GUILL", "VEILL", "GAILL"]) &&
                 // 'guillotine' usually has '-ll-' pronounced as 'L' in english
-                !(self.string_at(-3, &["GUILLOT", "GUILLOR", "GUILLEN"]) ||
-                  self.string_exact(&["GUILL"]))) ||
+                !(self.string_at(-3, pats!["GUILLOT", "GUILLOR", "GUILLEN"]) ||
+                  self.string_exact(pats!["GUILL"]))) ||
             // e.g. "brouillard", "gremillion"
-            self.string_start(&["ROBILL", "BROUILL", "GREMILL"]) ||
+            self.string_start(pats!["ROBILL", "BROUILL", "GREMILL"]) ||
             // e.g. 'mireille'
             // exception "reveille" usually pronounced as 're-vil-lee'
-            (self.string_at_end(-2, &["EILLE"]) && !self.string_at(-5, &["REVEILLE"]))
+            (self.string_at_end(-2, pats!["EILLE"]) && !self.string_at(-5, pats!["REVEILLE"]))
         {
             self.idx += 1;
             return true;
@@ -2430,11 +2507,11 @@ impl Metaphone3 {
         // spanish e.g. "cabrillo", "gallegos" but also "gorilla", "ballerina" -
         // give both pronunciations since an american might pronounce "cabrillo"
         // in the spanish or the american fashion.
-        if self.string_at_end(-1, &["ILLO", "ILLA", "ALLE"])
-            || (self.string_end(&["A", "O", "AS", "OS"])
-                && self.string_at(-1, &["AL", "IL"])
-                && !self.string_at(-1, &["ALLA"]))
-            || self.string_start(&[
+        if self.string_at_end(-1, pats!["ILLO", "ILLA", "ALLE"])
+            || (self.string_end(pats!["A", "O", "AS", "OS"])
+                && self.string_at(-1, pats!["AL", "IL"])
+                && !self.string_at(-1, pats!["ALLA"]))
+            || self.string_start(pats![
                 "LLA", "VILLE", "VILLA", "GALLARDO", "VALLADAR", "MAGALLAN", "CAVALLAR", "BALLASTE",
             ])
         {
@@ -2465,20 +2542,20 @@ impl Metaphone3 {
             !self.char_at(offset - 1, 'L') && !self.char_at(offset - 1, 'R') &&
             // lots of exceptions to this:
             !self.is_vowel_at(offset + 2) &&
-            !self.string_start(&["MCCLE", "MCLEL", "EMBLEM", "KADLEC", "ECCLESI", "COMPLEC", "COMPLEJ", "ROBLEDO"]) &&
-            !(idx + 2 == self.last_idx && self.string_at(offset, &["LET"])) &&
-            !self.string_at(offset, &["LEG", "LER", "LEX", "LESS", "LESQ", "LECT", "LEDG", "LETE", "LETH", "LETS", "LETT",
+            !self.string_start(pats!["MCCLE", "MCLEL", "EMBLEM", "KADLEC", "ECCLESI", "COMPLEC", "COMPLEJ", "ROBLEDO"]) &&
+            !(idx + 2 == self.last_idx && self.string_at(offset, pats!["LET"])) &&
+            !self.string_at(offset, pats!["LEG", "LER", "LEX", "LESS", "LESQ", "LECT", "LEDG", "LETE", "LETH", "LETS", "LETT",
                 "LETUS", "LETIV", "LETELY", "LETTER", "LETION", "LETIAN", "LETING", "LETORY", "LETTING"]) &&
             // e.g. "complement" !=> KAMPALMENT
-            !(self.string_at(offset, &["LEMENT"]) &&
-                !(self.string_at(-4, &["BATTLE", "TANGLE", "PUZZLE", "RABBLE", "BABBLE"]) ||
-                  self.string_at(-3, &["TABLE"]))) &&
-            !(idx + 2 == self.last_idx && self.string_at(offset - 2, &["OCLES", "ACLES", "AKLES"])) &&
-            !self.string_at(offset - 3, &["LISLE", "AISLE"]) && !self.string_start(&["ISLE"]) &&
-            !self.string_start(&["ROBLES"]) &&
-            !self.string_at(offset - 4, &["PROBLEM", "RESPLEN"]) &&
-            !self.string_at(offset - 3, &["REPLEN"]) &&
-            !self.string_at(offset - 2, &["SPLE"]) &&
+            !(self.string_at(offset, pats!["LEMENT"]) &&
+                !(self.string_at(-4, pats!["BATTLE", "TANGLE", "PUZZLE", "RABBLE", "BABBLE"]) ||
+                  self.string_at(-3, pats!["TABLE"]))) &&
+            !(idx + 2 == self.last_idx && self.string_at(offset - 2, pats!["OCLES", "ACLES", "AKLES"])) &&
+            !self.string_at(offset - 3, pats!["LISLE", "AISLE"]) && !self.string_start(pats!["ISLE"]) &&
+            !self.string_start(pats!["ROBLES"]) &&
+            !self.string_at(offset - 4, pats!["PROBLEM", "RESPLEN"]) &&
+            !self.string_at(offset - 3, pats!["REPLEN"]) &&
+            !self.string_at(offset - 2, pats!["SPLE"]) &&
             !self.char_at(offset - 1, 'H') && !self.char_at(offset - 1, 'W')
         {
             self.metaph_add_str("AL", "AL");
@@ -2502,8 +2579,8 @@ impl Metaphone3 {
             && self.char_at(offset + 1, 'E')
             && idx > 1
             && idx + 1 != self.last_idx
-            && !(self.string_at(offset + 1, &["ES", "ED"]) && idx + 2 == self.last_idx)
-            && !self.string_at(offset - 1, &["RLEST"])
+            && !(self.string_at(offset + 1, pats!["ES", "ED"]) && idx + 2 == self.last_idx)
+            && !self.string_at(offset - 1, pats!["RLEST"])
         {
             self.metaph_add_str("LA", "LA");
             self.idx = self.skip_vowels(self.idx + 1);
@@ -2541,11 +2618,11 @@ impl Metaphone3 {
     }
 
     fn encode_silent_m_at_beginning(&mut self) -> bool {
-        self.string_at_start(0, &["MN"])
+        self.string_at_start(0, pats!["MN"])
     }
 
     fn encode_mr_and_mrs(&mut self) -> bool {
-        if self.string_exact(&["MR"]) {
+        if self.string_exact(pats!["MR"]) {
             if self.encode_vowels {
                 self.metaph_add_str("MASTAR", "MASTAR");
             } else {
@@ -2553,7 +2630,7 @@ impl Metaphone3 {
             }
             self.idx += 1;
             return true;
-        } else if self.string_exact(&["MRS"]) {
+        } else if self.string_exact(pats!["MRS"]) {
             if self.encode_vowels {
                 self.metaph_add_str("MASAS", "MASAS");
             } else {
@@ -2571,7 +2648,7 @@ impl Metaphone3 {
         // scottish names e.g. 'macintosh'
         if self.string_at_start(
             0,
-            &[
+            pats![
                 "MC",
                 "MACIVER",
                 "MACEWEN",
@@ -2586,9 +2663,9 @@ impl Metaphone3 {
                 self.metaph_add_str("MK", "MK");
             }
 
-            if self.string_start(&["MC"]) {
+            if self.string_start(pats!["MC"]) {
                 // watch out for e.g. "McGeorge"
-                if self.string_at(2, &["K", "G", "Q"]) && !self.string_at(2, &["GEOR"]) {
+                if self.string_at(2, pats!["K", "G", "Q"]) && !self.string_at(2, pats!["GEOR"]) {
                     self.idx += 2;
                 } else {
                     self.idx += 1;
@@ -2604,7 +2681,7 @@ impl Metaphone3 {
     }
 
     fn encode_mpt(&mut self) -> bool {
-        if self.string_at(-2, &["COMPTROL"]) || self.string_at(-4, &["ACCOMPT"]) {
+        if self.string_at(-2, pats!["COMPTROL"]) || self.string_at(-4, pats!["ACCOMPT"]) {
             self.metaph_add('N');
             self.idx += 1;
             return true;
@@ -2616,14 +2693,14 @@ impl Metaphone3 {
     fn test_silent_mb_1(&self) -> bool {
         // e.g. "LAMB", "COMB", "LIMB", "DUMB", "BOMB"
         // Handle combining roots first
-        self.string_at_start(-3, &["THUMB"])
-            || self.string_at_start(-2, &["DUMB", "BOMB", "DAMN", "LAMB", "NUMB", "TOMB"])
+        self.string_at_start(-3, pats!["THUMB"])
+            || self.string_at_start(-2, pats!["DUMB", "BOMB", "DAMN", "LAMB", "NUMB", "TOMB"])
     }
 
     fn test_pronounced_mb(&self) -> bool {
-        self.string_at(-2, &["NUMBER"])
-            || (self.string_at(2, &["A", "O"]) && !self.string_at(-2, &["DUMBASS"]))
-            || self.string_at(-2, &["LAMBEN", "LAMBER", "LAMBET", "TOMBIG", "LAMBRE"])
+        self.string_at(-2, pats!["NUMBER"])
+            || (self.string_at(2, pats!["A", "O"]) && !self.string_at(-2, pats!["DUMBASS"]))
+            || self.string_at(-2, pats!["LAMBEN", "LAMBER", "LAMBET", "TOMBIG", "LAMBRE"])
     }
 
     fn test_silent_mb_2(&self) -> bool {
@@ -2635,28 +2712,28 @@ impl Metaphone3 {
                 // but not at end of word. The tests are for standard
                 // noun suffixes.
                 // e.g. "climbing" => KLMNK
-                self.string_at(2, &["ING", "ABL", "LIKE"])
-                || self.string_at_end(2, &["S"])
-                || self.string_at(-5, &["BUNCOMB"])
+                self.string_at(2, pats!["ING", "ABL", "LIKE"])
+                || self.string_at_end(2, pats!["S"])
+                || self.string_at(-5, pats!["BUNCOMB"])
                 || //e.g. "bomber"
-                (self.string_at_end(2, &["ED", "ER"])
-                    && (self.string_start(&["CLIMB", "PLUMB"])
-                        || !self.string_at(-1, &["IMBER", "AMBER", "EMBER", "UMBER"]))
-                    && !self.string_at(-2, &["CUMBER", "SOMBER"])))
+                (self.string_at_end(2, pats!["ED", "ER"])
+                    && (self.string_start(pats!["CLIMB", "PLUMB"])
+                        || !self.string_at(-1, pats!["IMBER", "AMBER", "EMBER", "UMBER"]))
+                    && !self.string_at(-2, pats!["CUMBER", "SOMBER"])))
     }
 
     fn test_pronounced_mb_2(&self) -> bool {
         // e.g. "bombastic", "umbrage", "flamboyant"
-        self.string_at(-1, &["OMBAS", "OMBAD", "UMBRA"]) || self.string_at(-3, &["FLAM"])
+        self.string_at(-1, pats!["OMBAS", "OMBAD", "UMBRA"]) || self.string_at(-3, pats!["FLAM"])
     }
 
     fn test_mn(&self) -> bool {
         self.char_next_is('N')
             && (self.idx + 1 == self.last_idx
                 || // or at the end of a word but followed by suffixes
-                self.string_at_end(2, &["S", "LY", "ER", "ED", "ING", "EST"])
-                || self.string_at(-2, &["DAMNEDEST"])
-                || self.string_at(-5, &["GODDAMNIT"]))
+                self.string_at_end(2, pats!["S", "LY", "ER", "ED", "ING", "EST"])
+                || self.string_at(-2, pats!["DAMNEDEST"])
+                || self.string_at(-5, pats!["GODDAMNIT"]))
     }
 
     fn encode_mb(&mut self) {
@@ -2684,7 +2761,7 @@ impl Metaphone3 {
         }
 
         // e.g. "aloneness",
-        if !self.string_at(-2, &["MONSIEUR"]) && !self.string_at(-2, &["NENESS"]) {
+        if !self.string_at(-2, pats!["MONSIEUR"]) && !self.string_at(-2, pats!["NENESS"]) {
             self.metaph_add('N');
         }
     }
@@ -2693,8 +2770,8 @@ impl Metaphone3 {
     //"entrants"
     fn encode_nce(&mut self) -> bool {
         // 'acceptance', 'accountancy'
-        if self.string_at(1, &["C", "S"])
-            && self.string_at(2, &["E", "Y", "I"])
+        if self.string_at(1, pats!["C", "S"])
+            && self.string_at(2, pats!["E", "Y", "I"])
             && (self.idx + 2 == self.last_idx
                 || (self.idx + 3 == self.last_idx && self.char_at(3, 'S')))
         {
@@ -2726,15 +2803,15 @@ impl Metaphone3 {
     }
 
     fn encode_silent_p_at_beginning(&mut self) -> bool {
-        self.string_at_start(0, &["PN", "PF", "PS", "PT"])
+        self.string_at_start(0, pats!["PN", "PF", "PS", "PT"])
     }
 
     fn encode_pt(&mut self) -> bool {
         // 'pterodactyl', 'receipt', 'asymptote'
         if self.char_next_is('T')
-            && (self.string_at_start(0, &["PTERO"])
-                || self.string_at(-5, &["RECEIPT"])
-                || self.string_at(-4, &["ASYMPTOT"]))
+            && (self.string_at_start(0, pats!["PTERO"])
+                || self.string_at(-5, pats!["RECEIPT"])
+                || self.string_at(-4, pats!["ASYMPTOT"]))
         {
             self.metaph_add('T');
             self.idx += 1;
@@ -2750,21 +2827,21 @@ impl Metaphone3 {
     fn encode_ph(&mut self) -> bool {
         if self.char_next_is('H') {
             // 'PH' silent in these contexts
-            if self.string_at(0, &["PHTHALEIN"])
-                || self.string_at_start(0, &["PHTH"])
-                || self.string_at(-3, &["APOPHTHEGM"])
+            if self.string_at(0, pats!["PHTHALEIN"])
+                || self.string_at_start(0, pats!["PHTH"])
+                || self.string_at(-3, pats!["APOPHTHEGM"])
             {
                 self.metaph_add('0');
                 self.idx += 3;
             } else if self.idx > 0
                 && (self.string_at(
                     2,
-                    &[
+                    pats![
                         "AM", "EAD", "OLE", "ELD", "ILL", "OLD", "EAP", "ERD", "ARD", "ANG", "ORN",
                         "EAV", "ART", "OUSE", "AMMER", "AZARD", "UGGER", "OLSTER",
                     ],
-                ) && !self.string_at(-1, &["LPHAM"]))
-                && !self.string_at(-3, &["LYMPH", "NYMPH"])
+                ) && !self.string_at(-1, pats!["LPHAM"]))
+                && !self.string_at(-3, pats!["LYMPH", "NYMPH"])
             {
                 // combining forms
                 // 'sheepherd', 'upheaval', 'cupholder'
@@ -2793,7 +2870,7 @@ impl Metaphone3 {
 
     fn encode_rps(&mut self) -> bool {
         // '-corps-', 'corpsman'
-        if self.string_at(-3, &["CORPS"]) && !self.string_at(-3, &["CORPSE"]) {
+        if self.string_at(-3, pats!["CORPS"]) && !self.string_at(-3, pats!["CORPSE"]) {
             self.idx += 1;
             return true;
         }
@@ -2802,12 +2879,12 @@ impl Metaphone3 {
 
     fn encode_coup(&mut self) -> bool {
         // 'coup'
-        self.string_at_end(-3, &["COUP"]) && !self.string_at(-5, &["RECOUP"])
+        self.string_at_end(-3, pats!["COUP"]) && !self.string_at(-5, pats!["RECOUP"])
     }
 
     fn encode_pneum(&mut self) -> bool {
         // '-pneum-'
-        if self.string_at(1, &["NEUM"]) {
+        if self.string_at(1, pats!["NEUM"]) {
             self.metaph_add('N');
             self.idx += 1;
             return true;
@@ -2817,7 +2894,7 @@ impl Metaphone3 {
 
     fn encode_psych(&mut self) -> bool {
         // '-psych-'
-        if self.string_at(1, &["SYCH"]) {
+        if self.string_at(1, pats!["SYCH"]) {
             if self.encode_vowels {
                 self.metaph_add_str("SAK", "SAK");
             } else {
@@ -2830,7 +2907,7 @@ impl Metaphone3 {
     }
 
     fn encode_psalm(&mut self) -> bool {
-        if self.string_at(1, &["SALM"]) {
+        if self.string_at(1, pats!["SALM"]) {
             if self.encode_vowels {
                 self.metaph_add_str("SAM", "SAM");
             } else {
@@ -2845,14 +2922,14 @@ impl Metaphone3 {
     fn encode_pb(&mut self) {
         // e.g. "campbell", "raspberry"
         // eat redundant 'P' or 'B'
-        if self.string_at(1, &["P", "B"]) {
+        if self.string_at(1, pats!["P", "B"]) {
             self.idx += 1;
         }
     }
 
     fn encode_q(&mut self) {
         // current pinyin
-        if self.string_at(0, &["QIN"]) {
+        if self.string_at(0, pats!["QIN"]) {
             self.metaph_add('X');
             return;
         }
@@ -2874,7 +2951,7 @@ impl Metaphone3 {
         }
 
         // eat redundant 'R'; also skip 'S' as well as 'R' in "poitiers"
-        if self.char_next_is('R') || self.string_at(-6, &["POITIERS"]) {
+        if self.char_next_is('R') || self.string_at(-6, pats!["POITIERS"]) {
             self.idx += 1;
         }
     }
@@ -2883,16 +2960,16 @@ impl Metaphone3 {
     fn encode_rz(&mut self) -> bool {
         if self.string_at(
             -2,
-            &["GARZ", "KURZ", "MARZ", "MERZ", "HERZ", "PERZ", "WARZ"],
-        ) || self.string_at(0, &["RZANO", "RZOLA"])
-            || self.string_at(-1, &["ARZA", "ARZN"])
+            pats!["GARZ", "KURZ", "MARZ", "MERZ", "HERZ", "PERZ", "WARZ"],
+        ) || self.string_at(0, pats!["RZANO", "RZOLA"])
+            || self.string_at(-1, pats!["ARZA", "ARZN"])
         {
             return false;
         }
 
         // 'yastrzemski' usually has 'z' silent in
         // united states, but should get 'X' in poland
-        if self.string_at(-4, &["YASTRZEMSKI"]) {
+        if self.string_at(-4, pats!["YASTRZEMSKI"]) {
             self.metaph_add_alt('R', 'X');
             self.idx += 1;
             return true;
@@ -2901,7 +2978,7 @@ impl Metaphone3 {
         // 'BRZEZINSKI' gets two pronunciations
         // in the united states, neither of which
         // are authentically polish
-        if self.string_at(-1, &["BRZEZINSKI"]) {
+        if self.string_at(-1, pats!["BRZEZINSKI"]) {
             self.metaph_add_str("RS", "RJ");
             //skip of 2nd Z
             self.idx += 3;
@@ -2910,8 +2987,8 @@ impl Metaphone3 {
 
         // 'z' in 'rz after voiceless consonant gets 'X'
         // in alternate polish style pronunciation
-        if self.string_at(-1, &["TRZ", "PRZ", "KRZ"])
-            || (self.string_at(0, &["RZ"]) && (self.is_vowel_at(-1) || self.idx == 0))
+        if self.string_at(-1, pats!["TRZ", "PRZ", "KRZ"])
+            || (self.string_at(0, pats!["RZ"]) && (self.is_vowel_at(-1) || self.idx == 0))
         {
             self.metaph_add_str("RS", "X");
             self.idx += 1;
@@ -2920,7 +2997,7 @@ impl Metaphone3 {
 
         // 'z' in 'rz after voiceled consonant, vowel, or at
         // beginning gets 'J' in alternate polish style pronunciation
-        if self.string_at(-1, &["BRZ", "DRZ", "GRZ"]) {
+        if self.string_at(-1, pats!["BRZ", "DRZ", "GRZ"]) {
             self.metaph_add_str("RS", "J");
             self.idx += 1;
             return true;
@@ -2934,13 +3011,13 @@ impl Metaphone3 {
         // word is from the french or because it is no longer pronounced.
         // e.g. "rogier", "monsieur", "surburban"
         if (self.idx == self.last_idx
-            && self.string_at(-2, &["IER"])
+            && self.string_at(-2, pats!["IER"])
             && // e.g. "metier"
-            (self.string_at(-5, &["MET", "VIV", "LUC"])
+            (self.string_at(-5, pats!["MET", "VIV", "LUC"])
                 || // e.g. "cartier", "bustier"
                 self.string_at(
                     -6,
-                    &[
+                    pats![
                         "CART", "DOSS", "FOUR", "OLIV", "BUST", "DAUM", "ATEL", "SONN", "CORM",
                         "MERC", "PELT", "POIR", "BERN", "FORT", "GREN", "SAUC", "GAGN", "GAUT",
                         "GRAN", "FORC", "MESS", "LUSS", "MEUN", "POTH", "HOLL", "CHEN",
@@ -2949,18 +3026,18 @@ impl Metaphone3 {
                 || // e.g. "croupier"
                 self.string_at(
                     -7,
-                    &["CROUP", "TORCH", "CLOUT", "FOURN", "GAUTH", "TROTT", "DEROS", "CHART"],
+                    pats!["CROUP", "TORCH", "CLOUT", "FOURN", "GAUTH", "TROTT", "DEROS", "CHART"],
                 )
                 || // e.g. "chevalier"
                 self.string_at(
                     -8,
-                    &["CHEVAL", "LAVOIS", "PELLET", "SOMMEL", "TREPAN", "LETELL", "COLOMB"],
+                    pats!["CHEVAL", "LAVOIS", "PELLET", "SOMMEL", "TREPAN", "LETELL", "COLOMB"],
                 )
-                || self.string_at(-9, &["CHARCUT"])
-                || self.string_at(-10, &["CHARPENT"])))
-            || self.string_at(-2, &["SURBURB", "WORSTED", "WORCESTER"])
-            || self.string_at(-7, &["MONSIEUR"])
-            || self.string_at(-6, &["POITIERS"])
+                || self.string_at(-9, pats!["CHARCUT"])
+                || self.string_at(-10, pats!["CHARPENT"])))
+            || self.string_at(-2, pats!["SURBURB", "WORSTED", "WORCESTER"])
+            || self.string_at(-7, pats!["MONSIEUR"])
+            || self.string_at(-6, pats!["POITIERS"])
         {
             return true;
         }
@@ -2976,11 +3053,11 @@ impl Metaphone3 {
         if self.encode_vowels
             && self.char_next_is('E')
             && self.length > 3
-            && !self.string_start(&["OUTRE", "LIBRE", "ANDRE"])
-            && !self.string_exact(&["FRED", "TRES"])
-            && !self.string_at(-2, &["LDRED", "LFRED", "NDRED", "NFRED", "NDRES", "IFRED"]) //"TRES" ?
+            && !self.string_start(pats!["OUTRE", "LIBRE", "ANDRE"])
+            && !self.string_exact(pats!["FRED", "TRES"])
+            && !self.string_at(-2, pats!["LDRED", "LFRED", "NDRED", "NFRED", "NDRES", "IFRED"]) //"TRES" ?
             && !self.is_vowel_at(-1)
-            && (self.idx + 1 == self.last_idx || self.string_at_end(2, &["D", "S"]))
+            && (self.idx + 1 == self.last_idx || self.string_at_end(2, pats!["D", "S"]))
         {
             self.metaph_add_str("AR", "AR");
             return true;
@@ -3019,13 +3096,13 @@ impl Metaphone3 {
 
         self.metaph_add('S');
 
-        if self.string_at(1, &["S", "Z"]) && !self.string_at(1, &["SH"]) {
+        if self.string_at(1, pats!["S", "Z"]) && !self.string_at(1, pats!["SH"]) {
             self.idx += 1;
         }
     }
 
     fn encode_skj(&mut self) -> bool {
-        if self.string_at(0, &["SKJO", "SKJU"]) && self.is_vowel_at(3) {
+        if self.string_at(0, pats!["SKJO", "SKJU"]) && self.is_vowel_at(3) {
             self.metaph_add('X');
             self.idx += 2;
             return true;
@@ -3051,7 +3128,7 @@ impl Metaphone3 {
     }
 
     fn names_beginning_with_sw_that_get_alt_sv(&self) -> bool {
-        self.string_start(&[
+        self.string_start(pats![
             "SWANSON",
             "SWENSON",
             "SWINSON",
@@ -3064,7 +3141,7 @@ impl Metaphone3 {
     }
 
     fn names_beginning_with_sw_that_get_alv_xv(&self) -> bool {
-        self.string_start(&[
+        self.string_start(pats![
             "SWART",
             "SWARTZ",
             "SWARTS",
@@ -3083,7 +3160,7 @@ impl Metaphone3 {
     }
 
     fn encode_sj(&mut self) -> bool {
-        if self.string_start(&["SJ"]) {
+        if self.string_start(pats!["SJ"]) {
             self.metaph_add('X');
             self.idx += 1;
             return true;
@@ -3093,13 +3170,13 @@ impl Metaphone3 {
 
     fn encode_silent_french_s_final(&mut self) -> bool {
         // "louis" is an exception because it gets two pronunciations
-        if self.string_start(&["LOUIS"]) && self.idx == self.last_idx {
+        if self.string_start(pats!["LOUIS"]) && self.idx == self.last_idx {
             self.metaph_add_alt('S', '\0');
             return true;
         }
 
         if self.idx == self.last_idx
-            && ((self.string_start(&[
+            && ((self.string_start(pats![
                 "YVES",
                 "ARKANSAS",
                 "FRANCAIS",
@@ -3113,13 +3190,13 @@ impl Metaphone3 {
                 "RENDEZVOUS",
                 "CONTRETEMPS",
                 "DESLAURIERS",
-            ]) || self.string_exact(&["HORS"])
-                || self.string_end(&[
+            ]) || self.string_exact(pats!["HORS"])
+                || self.string_end(pats![
                     "CAMUS", "YPRES", "MESNES", "DEBRIS", "BLANCS", "INGRES", "CANNES", "CHABLIS",
                     "APROPOS", "JACQUES", "ELYSEES", "OEUVRES", "GEORGES", "DESPRES",
                 ]))
-                || (self.string_at(-2, &["AI", "OI", "UI"])
-                    && !self.string_start(&["LOIS", "LUIS"])))
+                || (self.string_at(-2, pats!["AI", "OI", "UI"])
+                    && !self.string_start(pats!["LOIS", "LUIS"])))
         {
             return true;
         }
@@ -3130,7 +3207,7 @@ impl Metaphone3 {
         // french words familiar to americans where internal s is silent
         self.string_at(
             -2,
-            &[
+            pats![
                 "MESNES",
                 "DESCHAM",
                 "DESPRES",
@@ -3143,39 +3220,39 @@ impl Metaphone3 {
                 "DESLAUR",
                 "DESCARTES",
             ],
-        ) || self.string_at(-5, &["DUQUESNE", "DUCHESNE"])
-            || self.string_at(-3, &["FRESNEL", "GROSVENOR"])
-            || self.string_at(-4, &["LOUISVILLE"])
-            || self.string_at(-7, &["BEAUCHESNE", "ILLINOISAN"])
+        ) || self.string_at(-5, pats!["DUQUESNE", "DUCHESNE"])
+            || self.string_at(-3, pats!["FRESNEL", "GROSVENOR"])
+            || self.string_at(-4, pats!["LOUISVILLE"])
+            || self.string_at(-7, pats!["BEAUCHESNE", "ILLINOISAN"])
     }
 
     fn encode_isl(&mut self) -> bool {
         // special cases 'island', 'isle', 'carlisle', 'carlysle'
-        (self.string_at(-2, &["LISL", "LYSL", "AISL"])
-            && !self.string_at(-3, &["PAISLEY", "BAISLEY", "ALISLAM", "ALISLAH", "ALISLAA"]))
+        (self.string_at(-2, pats!["LISL", "LYSL", "AISL"])
+            && !self.string_at(-3, pats!["PAISLEY", "BAISLEY", "ALISLAM", "ALISLAH", "ALISLAA"]))
             || (self.idx == 1
-                && (self.string_at(-1, &["ISLE", "ISLAN"])
-                    && !self.string_at(-1, &["ISLEY", "ISLER"])))
+                && (self.string_at(-1, pats!["ISLE", "ISLAN"])
+                    && !self.string_at(-1, pats!["ISLEY", "ISLER"])))
     }
 
     fn encode_stl(&mut self) -> bool {
         // 'hustle', 'bustle', 'whistle'
-        if (self.string_at(0, &["STLE", "STLI"]) && !self.string_at(2, &["LESS", "LIKE", "LINE"])) ||
-            self.string_at(-3, &["THISTLY", "BRISTLY", "GRISTLY"]) ||
+        if (self.string_at(0, pats!["STLE", "STLI"]) && !self.string_at(2, pats!["LESS", "LIKE", "LINE"])) ||
+            self.string_at(-3, pats!["THISTLY", "BRISTLY", "GRISTLY"]) ||
             // e.g. "corpuscle"
-            self.string_at(-1, &["USCLE"])
+            self.string_at(-1, pats!["USCLE"])
         {
             // KRISTEN, KRYSTLE, CRYSTLE, KRISTLE all pronounce the 't'
             // also, exceptions where "-LING" is a nominalizing suffix
-            if self.string_start(&[
+            if self.string_start(pats![
                 "KRISTEN",
                 "KRYSTLE",
                 "CRYSTLE",
                 "KRISTLE",
                 "CHRISTENSEN",
                 "CHRISTENSON",
-            ]) || self.string_at(-3, &["FIRSTLING"])
-                || self.string_at(-2, &["NESTLING", "WESTLING"])
+            ]) || self.string_at(-3, pats!["FIRSTLING"])
+                || self.string_at(-2, pats!["NESTLING", "WESTLING"])
             {
                 self.metaph_add_str("ST", "ST");
                 self.idx += 1;
@@ -3183,7 +3260,7 @@ impl Metaphone3 {
                 if self.encode_vowels
                     && self.char_at(3, 'E')
                     && !self.char_at(4, 'R')
-                    && !self.string_at(3, &["EY", "ETTE", "ETTA"])
+                    && !self.string_at(3, pats!["EY", "ETTE", "ETTA"])
                 {
                     self.metaph_add_str("SAL", "SAL");
                     self.flag_al_inversion = true;
@@ -3199,7 +3276,7 @@ impl Metaphone3 {
     }
 
     fn encode_christmas(&mut self) -> bool {
-        if self.string_at(-4, &["CHRISTMA"]) {
+        if self.string_at(-4, pats!["CHRISTMA"]) {
             self.metaph_add_str("SM", "SM");
             self.idx += 2;
             return true;
@@ -3209,7 +3286,7 @@ impl Metaphone3 {
 
     fn encode_sthm(&mut self) -> bool {
         // 'asthma', 'isthmus'
-        if self.string_at(0, &["STHM"]) {
+        if self.string_at(0, pats!["STHM"]) {
             self.metaph_add_str("SM", "SM");
             self.idx += 3;
             return true;
@@ -3219,8 +3296,8 @@ impl Metaphone3 {
 
     fn encode_isten(&mut self) -> bool {
         // 't' is silent in verb, pronounced in name
-        if self.string_start(&["CHRISTEN"]) {
-            if self.root_or_inflections("CHRISTEN") || self.string_start(&["CHRISTENDOM"]) {
+        if self.string_start(pats!["CHRISTEN"]) {
+            if self.root_or_inflections("CHRISTEN") || self.string_start(pats!["CHRISTENDOM"]) {
                 self.metaph_add_str("S", "ST");
             } else {
                 // e.g. 'christenson', 'christene'
@@ -3231,8 +3308,8 @@ impl Metaphone3 {
         }
 
         // e.g. 'glisten', 'listen'
-        if self.string_at(-2, &["LISTEN", "RISTEN", "HASTEN", "FASTEN", "MUSTNT"])
-            || self.string_at(-3, &["MOISTEN"])
+        if self.string_at(-2, pats!["LISTEN", "RISTEN", "HASTEN", "FASTEN", "MUSTNT"])
+            || self.string_at(-3, pats!["MOISTEN"])
         {
             self.metaph_add('S');
             self.idx += 1;
@@ -3243,7 +3320,7 @@ impl Metaphone3 {
     }
 
     fn encode_sugar(&mut self) -> bool {
-        if self.string_at(0, &["SUGAR"]) {
+        if self.string_at(0, pats!["SUGAR"]) {
             self.metaph_add('X');
             return true;
         }
@@ -3251,9 +3328,9 @@ impl Metaphone3 {
     }
 
     fn encode_sh(&mut self) -> bool {
-        if self.string_at(0, &["SH"]) {
+        if self.string_at(0, pats!["SH"]) {
             // exception
-            if self.string_at(-2, &["CASHMERE"]) {
+            if self.string_at(-2, pats!["CASHMERE"]) {
                 self.metaph_add('J');
                 self.idx += 1;
                 return true;
@@ -3261,22 +3338,22 @@ impl Metaphone3 {
 
             // combining forms, e.g. 'clotheshorse', 'woodshole'
             if self.idx > 0
-                && (self.string_at_end(1, &["HAP"]) ||
+                && (self.string_at_end(1, pats!["HAP"]) ||
                     // e.g. "hartsheim", "clothshorse"
                     // e.g. "dishonor"
-                    self.string_at(1, &["HEIM", "HOEK", "HOLM", "HOLZ", "HOOD", "HEAD", "HEID",
+                    self.string_at(1, pats!["HEIM", "HOEK", "HOLM", "HOLZ", "HOOD", "HEAD", "HEID",
                         "HAAR", "HORS", "HOLE", "HUND", "HELM", "HAWK", "HILL", "HEART", "HATCH", "HOUSE", "HOUND", "HONOR"]) ||
                     // e.g. "mishear"
-                    self.string_at_end(2, &["EAR"]) ||
+                    self.string_at_end(2, pats!["EAR"]) ||
                     // e.g. "hartshorn"
-                    (self.string_at(2, &["ORN"]) && !self.string_at(-2, &["UNSHORN"])) ||
+                    (self.string_at(2, pats!["ORN"]) && !self.string_at(-2, pats!["UNSHORN"])) ||
                     // e.g. "newshour" but not "bashour", "manshour"
-                    (self.string_at(1, &["HOUR"]) && !self.string_start(&["ASHOUR", "BASHOUR", "MANSHOUR"])) ||
+                    (self.string_at(1, pats!["HOUR"]) && !self.string_start(pats!["ASHOUR", "BASHOUR", "MANSHOUR"])) ||
                     // e.g. "dishonest", "grasshopper"
-                    self.string_at(2, &["ARMON", "ONEST", "ALLOW", "OLDER", "OPPER", "EIMER",
+                    self.string_at(2, pats!["ARMON", "ONEST", "ALLOW", "OLDER", "OPPER", "EIMER",
                         "ANDLE", "ONOUR", "ABILLE", "UMANCE", "ABITUA"]))
             {
-                if !self.string_at(-1, &["S"]) {
+                if !self.string_at(-1, pats!["S"]) {
                     self.metaph_add('S');
                 }
             } else {
@@ -3292,11 +3369,11 @@ impl Metaphone3 {
 
     fn encode_sch(&mut self) -> bool {
         // these words were combining forms many centuries ago
-        if self.string_at(1, &["CH"]) {
+        if self.string_at(1, pats!["CH"]) {
             if self.idx > 0 &&
                 // e.g. "mischief", "escheat"
-                (self.string_at(3, &["IEF", "EAT", "ANCE", "ARGE"]) ||
-                    self.string_start(&["ESCHEW"]))
+                (self.string_at(3, pats!["IEF", "EAT", "ANCE", "ARGE"]) ||
+                    self.string_start(pats!["ESCHEW"]))
             {
                 self.metaph_add('S');
                 return true;
@@ -3307,18 +3384,18 @@ impl Metaphone3 {
             // "schiz-"
             if (self.string_at(
                 3,
-                &["OO", "ER", "EN", "UY", "ED", "EM", "IA", "IZ", "IS", "OL"],
-            ) && !self.string_at(0, &["SCHOLT", "SCHISL", "SCHERR"]))
-                || self.string_at(3, &["ISZ"])
-                || (self.string_at(-1, &["ESCHAT", "ASCHIN", "ASCHAL", "ISCHAE", "ISCHIA"])
-                    && !self.string_at(-2, &["FASCHING"]))
-                || self.string_at_end(-1, &["ESCHI"])
+                pats!["OO", "ER", "EN", "UY", "ED", "EM", "IA", "IZ", "IS", "OL"],
+            ) && !self.string_at(0, pats!["SCHOLT", "SCHISL", "SCHERR"]))
+                || self.string_at(3, pats!["ISZ"])
+                || (self.string_at(-1, pats!["ESCHAT", "ASCHIN", "ASCHAL", "ISCHAE", "ISCHIA"])
+                    && !self.string_at(-2, pats!["FASCHING"]))
+                || self.string_at_end(-1, pats!["ESCHI"])
                 || self.char_at(3, 'Y')
             {
                 // e.g. "schermerhorn", "schenker", "schistose"
 
-                if self.string_at(3, &["ER", "EN", "IS"])
-                    && (self.idx + 4 == self.last_idx || self.string_at(3, &["ENK", "ENB", "IST"]))
+                if self.string_at(3, pats!["ER", "EN", "IS"])
+                    && (self.idx + 4 == self.last_idx || self.string_at(3, pats!["ENK", "ENB", "IST"]))
                 {
                     self.metaph_add_str("X", "SK");
                 } else {
@@ -3337,9 +3414,9 @@ impl Metaphone3 {
 
     fn encode_sur(&mut self) -> bool {
         // 'erasure', 'usury'
-        if self.string_at(1, &["URE", "URA", "URY"]) {
+        if self.string_at(1, pats!["URE", "URA", "URY"]) {
             // 'sure', 'ensure'
-            if self.idx == 0 || self.string_at(-1, &["N", "K"]) || self.string_at(-2, &["NO"]) {
+            if self.idx == 0 || self.string_at(-1, pats!["N", "K"]) || self.string_at(-2, pats!["NO"]) {
                 self.metaph_add('X');
             } else {
                 self.metaph_add('J');
@@ -3353,9 +3430,9 @@ impl Metaphone3 {
 
     fn encode_su(&mut self) -> bool {
         // 'sensuous', 'consensual'
-        if self.string_at(1, &["UO", "UA"]) && self.idx != 0 {
+        if self.string_at(1, pats!["UO", "UA"]) && self.idx != 0 {
             // exceptions e.g. "persuade"
-            if self.string_at(-1, &["RSUA"]) {
+            if self.string_at(-1, pats!["RSUA"]) {
                 self.metaph_add('S');
             } else if self.is_vowel_at(-1) {
                 // exceptions e.g. "casual"
@@ -3371,9 +3448,9 @@ impl Metaphone3 {
     }
 
     fn encode_ssio(&mut self) -> bool {
-        if self.string_at(1, &["SION"]) {
+        if self.string_at(1, pats!["SION"]) {
             // "abcission"
-            if self.string_at(-2, &["CI"]) {
+            if self.string_at(-2, pats!["CI"]) {
                 self.metaph_add('J');
             } else if self.is_vowel_at(-1) {
                 // 'mission'
@@ -3391,7 +3468,7 @@ impl Metaphone3 {
         // e.g. "hessian", "assurance"
         if self.string_at(
             -1,
-            &[
+            pats![
                 "USSIA", "ESSUR", "ISSUR", "ISSUE", "ESSIAN", "ASSURE", "ASSURA", "ISSUAB",
                 "ISSUAN", "ASSIUS",
             ],
@@ -3405,29 +3482,29 @@ impl Metaphone3 {
 
     fn encode_sia(&mut self) -> bool {
         // e.g. "controversial", also "fuchsia", "ch" is silent
-        if self.string_at(-2, &["CHSIA"]) || self.string_at(-1, &["RSIAL"]) {
+        if self.string_at(-2, pats!["CHSIA"]) || self.string_at(-1, pats!["RSIAL"]) {
             self.metaph_add('X');
             self.advance_counter(2, 0);
             return true;
         }
 
         // names generally get 'X' where terms, e.g. "aphasia" get 'J'
-        if (self.string_at_start(-3, &["ALESIA", "ALYSIA", "ALISIA", "STASIA"])
-            && !self.string_start(&["ANASTASIA"]))
-            || self.string_at(-5, &["THERESIA", "DIONYSIAN"])
+        if (self.string_at_start(-3, pats!["ALESIA", "ALYSIA", "ALISIA", "STASIA"])
+            && !self.string_start(pats!["ANASTASIA"]))
+            || self.string_at(-5, pats!["THERESIA", "DIONYSIAN"])
         {
             self.metaph_add_alt('X', 'S');
             self.advance_counter(2, 0);
             return true;
         }
 
-        if self.string_at_end(0, &["SIA", "SIAN"]) || self.string_at(-5, &["AMBROSIAL"]) {
-            if (self.is_vowel_at(-1) || self.string_at(-1, &["R"])) &&
+        if self.string_at_end(0, pats!["SIA", "SIAN"]) || self.string_at(-5, pats!["AMBROSIAL"]) {
+            if (self.is_vowel_at(-1) || self.string_at(-1, pats!["R"])) &&
                 // exclude compounds based on names, or french or greek words
-                !(self.string_start(&["JAMES", "NICOS", "PEGAS", "PEPYS",
+                !(self.string_start(pats!["JAMES", "NICOS", "PEGAS", "PEPYS",
                     "HOBBES", "HOLMES", "JAQUES", "KEYNES",
                     "MALTHUS", "HOMOOUS", "MAGLEMOS", "HOMOIOUS",
-                    "LEVALLOIS", "TARDENOIS"]) || self.string_at(-4, &["ALGES"]))
+                    "LEVALLOIS", "TARDENOIS"]) || self.string_at(-4, pats!["ALGES"]))
             {
                 self.metaph_add('J');
             } else {
@@ -3443,14 +3520,14 @@ impl Metaphone3 {
 
     fn encode_sio(&mut self) -> bool {
         // special case, irish name
-        if self.string_start(&["SIOBHAN"]) {
+        if self.string_start(pats!["SIOBHAN"]) {
             self.metaph_add('X');
             self.advance_counter(2, 0);
             return true;
         }
-        if self.string_at(1, &["ION"]) {
+        if self.string_at(1, pats!["ION"]) {
             // e.g. "vision", "version"
-            if self.is_vowel_at(-1) || self.string_at(-2, &["ER", "UR"]) {
+            if self.is_vowel_at(-1) || self.string_at(-2, pats!["ER", "UR"]) {
                 self.metaph_add('J');
             } else {
                 // e.g. "declension"
@@ -3467,11 +3544,11 @@ impl Metaphone3 {
         // 'schneider'
         // also, -sz- in slavic language altho in hungarian it is pronounced 's'
 
-        if self.string_at_start(0, &["SM", "SN", "SL"]) || self.string_at(1, &["Z"]) {
+        if self.string_at_start(0, pats!["SM", "SN", "SL"]) || self.string_at(1, pats!["Z"]) {
             self.metaph_add_alt('S', 'X');
 
             // eat redundant 'Z'
-            if self.string_at(1, &["Z"]) {
+            if self.string_at(1, pats!["Z"]) {
                 self.idx += 1;
             }
 
@@ -3482,24 +3559,24 @@ impl Metaphone3 {
     }
 
     fn encode_sc(&mut self) -> bool {
-        if self.string_at(0, &["SC"]) {
+        if self.string_at(0, pats!["SC"]) {
             // exception 'viscount'
-            if self.string_at(-2, &["VISCOUNT"]) {
+            if self.string_at(-2, pats!["VISCOUNT"]) {
                 return true;
             }
 
             // encode "-SC<front vowel>-"
-            if self.string_at(2, &["I", "E", "Y"]) {
+            if self.string_at(2, pats!["I", "E", "Y"]) {
                 // e.g. "conscious"
                 // e.g. "prosciutto"
-                if self.string_at(2, &["IUT", "IOUS"])
-                    || self.string_at(-2, &["FASCIS"])
-                    || self.string_at(-3, &["CONSCIEN", "CRESCEND", "CONSCION"])
-                    || self.string_at(-4, &["OMNISCIEN"])
+                if self.string_at(2, pats!["IUT", "IOUS"])
+                    || self.string_at(-2, pats!["FASCIS"])
+                    || self.string_at(-3, pats!["CONSCIEN", "CRESCEND", "CONSCION"])
+                    || self.string_at(-4, pats!["OMNISCIEN"])
                 {
                     self.metaph_add('X');
-                } else if self.string_at(0, &["SCIVV", "SCIRO", "SCIPIO", "SCEPTIC", "SCEPSIS"])
-                    || self.string_at(-2, &["PISCITELLI"])
+                } else if self.string_at(0, pats!["SCIVV", "SCIRO", "SCIPIO", "SCEPTIC", "SCEPSIS"])
+                    || self.string_at(-2, pats!["PISCITELLI"])
                 {
                     self.metaph_add_str("SK", "SK");
                 } else {
@@ -3521,11 +3598,11 @@ impl Metaphone3 {
         // "nausea" by itself has => NJ as a more likely encoding. Other forms
         // using "nause-" (see encode_sea()) have X or S as more familiar
         // pronunciations
-        if self.string_at_end(-3, &["NAUSEA"])
-            || self.string_at(-2, &["CASUI"])
-            || (self.string_at(-1, &["OSIER", "ASIER"])
-                && !(self.string_start(&["OSIER", "EASIER"])
-                    || self.string_at(-2, &["ROSIER", "MOSIER"])))
+        if self.string_at_end(-3, pats!["NAUSEA"])
+            || self.string_at(-2, pats!["CASUI"])
+            || (self.string_at(-1, pats!["OSIER", "ASIER"])
+                && !(self.string_start(pats!["OSIER", "EASIER"])
+                    || self.string_at(-2, pats!["ROSIER", "MOSIER"])))
         {
             self.metaph_add_alt('J', 'X');
             self.advance_counter(2, 0);
@@ -3537,8 +3614,8 @@ impl Metaphone3 {
 
     fn encode_sea(&mut self) -> bool {
         //TODO: bug?  NAUSEO and not NAUSEAT?
-        if self.string_exact(&["SEAN"])
-            || (self.string_at(-3, &["NAUSEO"]) && !self.string_at(-3, &["NAUSEAT"]))
+        if self.string_exact(pats!["SEAN"])
+            || (self.string_at(-3, pats!["NAUSEO"]) && !self.string_at(-3, pats!["NAUSEAT"]))
         {
             self.metaph_add('X');
             self.advance_counter(2, 0);
@@ -3565,7 +3642,7 @@ impl Metaphone3 {
             return;
         }
 
-        if self.string_at(1, &["T", "D"]) {
+        if self.string_at(1, pats!["T", "D"]) {
             self.idx += 1;
         }
         self.metaph_add('T');
@@ -3574,12 +3651,12 @@ impl Metaphone3 {
     fn encode_t_initial(&mut self) -> bool {
         if self.idx == 0 {
             // americans usually pronounce "tzar" as "zar"
-            if self.string_at(1, &["SAR", "ZAR"]) {
+            if self.string_at(1, pats!["SAR", "ZAR"]) {
                 return true;
             }
 
             // old 'École française d'Extrême-Orient' chinese pinyin where 'ts-' => 'X'
-            if self.string_exact(&["TSO", "TSA", "TSU", "TSAO", "TSAI", "TSING", "TSANG"]) {
+            if self.string_exact(pats!["TSO", "TSA", "TSU", "TSAO", "TSAI", "TSING", "TSANG"]) {
                 self.metaph_add('X');
                 self.advance_counter(2, 1);
                 return true;
@@ -3599,8 +3676,8 @@ impl Metaphone3 {
                 return true;
             }
 
-            if self.string_exact(&["THU"])
-                || self.string_at(1, &["HAI", "HUY", "HAO", "HYME", "HYMY", "HANH", "HERES"])
+            if self.string_exact(pats!["THU"])
+                || self.string_at(1, pats!["HAI", "HUY", "HAO", "HYME", "HYMY", "HANH", "HERES"])
             {
                 self.metaph_add('T');
                 self.advance_counter(2, 1);
@@ -3612,7 +3689,7 @@ impl Metaphone3 {
     }
 
     fn encode_tch(&mut self) -> bool {
-        if self.string_at(1, &["CH"]) {
+        if self.string_at(1, pats!["CH"]) {
             self.metaph_add('X');
             self.idx += 2;
             return true;
@@ -3622,39 +3699,39 @@ impl Metaphone3 {
 
     fn encode_silent_french_t(&mut self) -> bool {
         // french silent T familiar to americans
-        (self.string_at_end(-4, &["MONET", "GENET", "CHAUT"])
-            || self.string_at(-2, &["POTPOURRI"])
-            || self.string_at(-3, &["MORTGAGE", "BOATSWAIN"])
+        (self.string_at_end(-4, pats!["MONET", "GENET", "CHAUT"])
+            || self.string_at(-2, pats!["POTPOURRI"])
+            || self.string_at(-3, pats!["MORTGAGE", "BOATSWAIN"])
             || self.string_at(
                 -4,
-                &[
+                pats![
                     "BERET", "BIDET", "FILET", "DEBUT", "DEPOT", "PINOT", "TAROT",
                 ],
             )
             || self.string_at(
                 -5,
-                &[
+                pats![
                     "BALLET", "BUFFET", "CACHET", "CHALET", "ESPRIT", "RAGOUT", "GOULET", "CHABOT",
                     "BENOIT",
                 ],
             )
             || self.string_at(
                 -6,
-                &[
+                pats![
                     "GOURMET", "BOUQUET", "CROCHET", "CROQUET", "PARFAIT", "PINCHOT", "CABARET",
                     "PARQUET", "RAPPORT", "TOUCHET", "COURBET", "DIDEROT",
                 ],
             )
             || self.string_at(
                 -7,
-                &[
+                pats![
                     "ENTREPOT", "CABERNET", "DUBONNET", "MASSENET", "MUSCADET", "RICOCHET",
                     "ESCARGOT",
                 ],
             )
             || self.string_at(
                 -8,
-                &[
+                pats![
                     "SOBRIQUET",
                     "CABRIOLET",
                     "CASSOULET",
@@ -3662,18 +3739,18 @@ impl Metaphone3 {
                     "CAMEMBERT",
                 ],
             ))
-            && !self.string_at(1, &["AN", "RY", "IC", "OM", "IN"])
+            && !self.string_at(1, pats!["AN", "RY", "IC", "OM", "IN"])
     }
 
     fn encode_tun_tul_tua_tuo(&mut self) -> bool {
         // e.g. "fortune", "fortunate"
-        if self.string_at(-3, &["FORTUN"])
+        if self.string_at(-3, pats!["FORTUN"])
             || // e.g. "capitulate"
-            (self.string_at(0, &["TUL"]) && self.is_vowel_at(-1) && self.is_vowel_at(3))
+            (self.string_at(0, pats!["TUL"]) && self.is_vowel_at(-1) && self.is_vowel_at(3))
             || // e.g. "obituary", "barbituate"
-            self.string_at(-2, &["BITUA", "BITUE"])
+            self.string_at(-2, pats!["BITUA", "BITUE"])
             || // e.g. "actual"
-            (self.idx > 1 && self.string_at(0, &["TUA", "TUO"]))
+            (self.idx > 1 && self.string_at(0, pats!["TUA", "TUO"]))
         {
             self.metaph_add_alt('X', 'T');
             return true;
@@ -3682,17 +3759,17 @@ impl Metaphone3 {
     }
 
     fn encode_tue_teu_teou_tul_tie(&mut self) -> bool {
-        if self.string_at(1, &["UENT"])
-            || self.string_at(-4, &["RIGHTEOUS"])
-            || self.string_at(-3, &["STATUTE", "AMATEUR", "STATUTOR"])
+        if self.string_at(1, pats!["UENT"])
+            || self.string_at(-4, pats!["RIGHTEOUS"])
+            || self.string_at(-3, pats!["STATUTE", "AMATEUR", "STATUTOR"])
             || // e.g. "blastula", "pasteur"
-            self.string_at(-1, &["NTULE", "NTULA", "STULE", "STULA", "STEUR"])
+            self.string_at(-1, pats!["NTULE", "NTULA", "STULE", "STULA", "STEUR"])
             || // e.g. "statue"
-            self.string_at_end(0, &["TUE"])
+            self.string_at_end(0, pats!["TUE"])
             || // e.g. "constituency"
-            self.string_at(0, &["TUENC"])
+            self.string_at(0, pats!["TUENC"])
             || // e.g. "patience"
-            self.string_at_end(0, &["TIENCE"])
+            self.string_at_end(0, pats!["TIENCE"])
         {
             self.metaph_add_alt('X', 'T');
             self.advance_counter(1, 0);
@@ -3704,11 +3781,11 @@ impl Metaphone3 {
 
     fn encode_tur_tiu_suffixes(&mut self) -> bool {
         // 'adventure', 'musculature'
-        if self.idx > 0 && self.string_at(1, &["URE", "URA", "URI", "URY", "URO", "IUS"]) {
+        if self.idx > 0 && self.string_at(1, pats!["URE", "URA", "URI", "URY", "URO", "IUS"]) {
             // exceptions e.g. 'tessitura', mostly from romance languages
-            if (self.string_at_end(1, &["URA", "URO"]) && !self.string_at(-3, &["VENTURA"]))
+            if (self.string_at_end(1, pats!["URA", "URO"]) && !self.string_at(-3, pats!["VENTURA"]))
                 || // e.g. "kachaturian", "hematuria"
-                self.string_at(1, &["URIA"])
+                self.string_at(1, pats!["URIA"])
             {
                 self.metaph_add('T');
             } else {
@@ -3724,33 +3801,33 @@ impl Metaphone3 {
     fn encode_ti(&mut self) -> bool {
         // '-tio-', '-tia-', '-tiu-'
         // except combining forms where T already pronounced e.g 'rooseveltian'
-        if (self.string_at(1, &["IO"]) && !self.string_at(-1, &["ETIOL"]))
-            || self.string_at(1, &["IAL"])
-            || self.string_at(-1, &["RTIUM", "ATIUM"])
-            || ((self.string_at(1, &["IAN"]) && self.idx > 0)
-                && !(self.string_at(-4, &["FAUSTIAN"])
-                    || self.string_at(-5, &["PROUSTIAN"])
-                    || self.string_at(-2, &["TATIANA"])
-                    || self.string_at(-3, &["KANTIAN", "GENTIAN"])
-                    || self.string_at(-8, &["ROOSEVELTIAN"]))
-                || (self.string_at_end(0, &["TIA"])
+        if (self.string_at(1, pats!["IO"]) && !self.string_at(-1, pats!["ETIOL"]))
+            || self.string_at(1, pats!["IAL"])
+            || self.string_at(-1, pats!["RTIUM", "ATIUM"])
+            || ((self.string_at(1, pats!["IAN"]) && self.idx > 0)
+                && !(self.string_at(-4, pats!["FAUSTIAN"])
+                    || self.string_at(-5, pats!["PROUSTIAN"])
+                    || self.string_at(-2, pats!["TATIANA"])
+                    || self.string_at(-3, pats!["KANTIAN", "GENTIAN"])
+                    || self.string_at(-8, pats!["ROOSEVELTIAN"]))
+                || (self.string_at_end(0, pats!["TIA"])
                     && // exceptions to above rules where the pronounciation is usually X
-                    !(self.string_at(-3, &["HESTIA", "MASTIA"])
-                        || self.string_at(-2, &["OSTIA"])
-                        || self.string_start(&["TIA"])
-                        || self.string_at(-5, &["IZVESTIA"])))
-                || self.string_at(1, &["IATE", "IATI", "IABL", "IATO", "IARY"])
-                || self.string_at(-5, &["CHRISTIAN"]))
+                    !(self.string_at(-3, pats!["HESTIA", "MASTIA"])
+                        || self.string_at(-2, pats!["OSTIA"])
+                        || self.string_start(pats!["TIA"])
+                        || self.string_at(-5, pats!["IZVESTIA"])))
+                || self.string_at(1, pats!["IATE", "IATI", "IABL", "IATO", "IARY"])
+                || self.string_at(-5, pats!["CHRISTIAN"]))
         {
-            if self.string_at_start(-2, &["ANTI"])
-                || self.string_start(&["PATIO", "PITIA", "DUTIA"])
+            if self.string_at_start(-2, pats!["ANTI"])
+                || self.string_start(pats!["PATIO", "PITIA", "DUTIA"])
             {
                 self.metaph_add('T');
-            } else if self.string_at(-4, &["EQUATION"]) {
+            } else if self.string_at(-4, pats!["EQUATION"]) {
                 self.metaph_add('J');
-            } else if self.string_at(0, &["TION"]) {
+            } else if self.string_at(0, pats!["TION"]) {
                 self.metaph_add('X');
-            } else if self.string_start(&["KATIA", "LATIA"]) {
+            } else if self.string_start(pats!["KATIA", "LATIA"]) {
                 self.metaph_add_alt('T', 'X');
             } else {
                 self.metaph_add_alt('X', 'T');
@@ -3765,7 +3842,7 @@ impl Metaphone3 {
 
     fn encode_tient(&mut self) -> bool {
         // e.g. 'patient'
-        if self.string_at(1, &["IENT"]) {
+        if self.string_at(1, pats!["IENT"]) {
             self.metaph_add_alt('X', 'T');
             self.advance_counter(2, 0);
             return true;
@@ -3775,9 +3852,9 @@ impl Metaphone3 {
 
     fn encode_tsch(&mut self) -> bool {
         // 'deutsch'
-        if self.string_at(0, &["TSCH"])
+        if self.string_at(0, pats!["TSCH"])
             && // combining forms in german where the 'T' is pronounced seperately
-            !self.string_at(-3, &["WELT", "KLAT", "FEST"])
+            !self.string_at(-3, pats!["WELT", "KLAT", "FEST"])
         {
             // pronounced the same as "ch" in "chit" => X
             self.metaph_add('X');
@@ -3789,7 +3866,7 @@ impl Metaphone3 {
 
     fn encode_tzsch(&mut self) -> bool {
         // 'neitzsche'
-        if self.string_at(0, &["TZSCH"]) {
+        if self.string_at(0, pats!["TZSCH"]) {
             self.metaph_add('X');
             self.idx += 4;
             return true;
@@ -3802,26 +3879,26 @@ impl Metaphone3 {
         if (self.idx > 0
             && self.string_at(
                 1,
-                &[
+                pats![
                     "HOOD", "HEAD", "HEID", "HAND", "HILL", "HOLD", "HAWK", "HEAP", "HERD", "HOLE",
                     "HOOK", "HUNT", "HUMO", "HAUS", "HOFF", "HARD",
                 ],
             )
-            && !self.string_at(-3, &["SOUTH", "NORTH"]))
-            || self.string_at(1, &["HOUSE", "HEART", "HASTE", "HYPNO", "HEQUE"])
+            && !self.string_at(-3, pats!["SOUTH", "NORTH"]))
+            || self.string_at(1, pats!["HOUSE", "HEART", "HASTE", "HYPNO", "HEQUE"])
             || // watch out for greek root "-thallic"
-            (self.string_at_end(1, &["HALL"]) && !self.string_at(-3, &["SOUTH", "NORTH"]))
-            || (self.string_at_end(1, &["HAM"])
-                && !self.string_start(&[
+            (self.string_at_end(1, pats!["HALL"]) && !self.string_at(-3, pats!["SOUTH", "NORTH"]))
+            || (self.string_at_end(1, pats!["HAM"])
+                && !self.string_start(pats![
                     "GOTHAM", "WITHAM", "LATHAM", "BENTHAM", "WALTHAM", "WORTHAM", "GRANTHAM",
                 ]))
-            || (self.string_at(1, &["HATCH"]) && !(self.idx == 0 || self.string_at(-2, &["UNTHATCH"])))
-            || self.string_at(-3, &["GOETHE", "WARTHOG"])
+            || (self.string_at(1, pats!["HATCH"]) && !(self.idx == 0 || self.string_at(-2, pats!["UNTHATCH"])))
+            || self.string_at(-3, pats!["GOETHE", "WARTHOG"])
             || // and some special cases where "-TH-" is usually pronounced 'T'
-            self.string_at(-2, &["ESTHER", "NATHALIE"])
+            self.string_at(-2, pats!["ESTHER", "NATHALIE"])
         {
             //special case
-            if self.string_at(-3, &["POSTHUM"]) {
+            if self.string_at(-3, pats!["POSTHUM"]) {
                 self.metaph_add('X');
             } else {
                 self.metaph_add('T');
@@ -3835,8 +3912,8 @@ impl Metaphone3 {
 
     fn encode_tth(&mut self) -> bool {
         // 'matthew' vs. 'outthink'
-        if self.string_at(0, &["TTH"]) {
-            if self.string_at(-2, &["MATTH"]) {
+        if self.string_at(0, pats!["TTH"]) {
+            if self.string_at(-2, pats!["MATTH"]) {
                 self.metaph_add('0');
             } else {
                 self.metaph_add_str("T0", "T0");
@@ -3849,9 +3926,9 @@ impl Metaphone3 {
     }
 
     fn encode_th(&mut self) -> bool {
-        if self.string_at(0, &["TH"]) {
+        if self.string_at(0, pats!["TH"]) {
             // '-clothes-'
-            if self.string_at(-3, &["CLOTHES"]) {
+            if self.string_at(-3, pats!["CLOTHES"]) {
                 // vowel already encoded so skip right to S
                 self.idx += 2;
                 return true;
@@ -3860,17 +3937,17 @@ impl Metaphone3 {
             // special case "thomas", "thames", "beethoven" or germanic words
             if self.string_at(
                 2,
-                &[
+                pats![
                     "OMAS", "OMPS", "OMPK", "OMSO", "OMSE", "AMES", "OVEN", "OFEN", "ILDA", "ILDE",
                 ],
-            ) || self.string_exact(&["THOM", "THOMS"])
-                || self.string_start(&["SCH", "VAN ", "VON "])
+            ) || self.string_exact(pats!["THOM", "THOMS"])
+                || self.string_start(pats!["SCH", "VAN ", "VON "])
             {
                 self.metaph_add('T');
             } else {
                 // give an 'etymological' 2nd
                 // encoding for "smith"
-                if self.string_start(&["SM"]) {
+                if self.string_start(pats!["SM"]) {
                     self.metaph_add_alt('0', 'T');
                 } else {
                     self.metaph_add('0');
@@ -3902,21 +3979,21 @@ impl Metaphone3 {
         }
 
         // e.g. 'zimbabwe'
-        if self.encode_vowels && self.string_at_end(0, &["WE"]) {
+        if self.encode_vowels && self.string_at_end(0, pats!["WE"]) {
             self.metaph_add('A');
         }
     }
 
     fn encode_silent_w_at_beginning(&mut self) -> bool {
-        self.string_at_start(0, &["WR"])
+        self.string_at_start(0, pats!["WR"])
     }
 
     fn encode_witz_wicz(&mut self) -> bool {
         // polish e.g. 'filipowicz'
-        if self.string_at_end(0, &["WICZ", "WITZ"]) {
+        if self.string_at_end(0, pats!["WICZ", "WITZ"]) {
             if self.encode_vowels {
                 // don't dupe A's
-                if !self.prim_buf.is_empty() && self.prim_buf[self.prim_buf.len() - 1] == b'A' {
+                if self.prim_buf.last == b'A' {
                     self.metaph_add_str("TS", "FAX");
                 } else {
                     self.metaph_add_str("ATS", "FAX");
@@ -3933,7 +4010,7 @@ impl Metaphone3 {
 
     fn encode_wr(&mut self) -> bool {
         // can also be in middle of word
-        if self.string_at(0, &["WR"]) {
+        if self.string_at(0, pats!["WR"]) {
             self.metaph_add('R');
             self.idx += 1;
             return true;
@@ -3962,11 +4039,11 @@ impl Metaphone3 {
     }
 
     fn encode_wh(&mut self) -> bool {
-        if self.string_at(0, &["WH"]) {
+        if self.string_at(0, pats!["WH"]) {
             // cases where it is pronounced as H
             // e.g. 'who', 'whole'
             if self.char_at(2, 'O')
-                && !self.string_at(2, &["OA", "OP", "OOP", "OMP", "ORL", "ORT", "OOSH"])
+                && !self.string_at(2, pats!["OA", "OP", "OOP", "OMP", "ORL", "ORT", "OOSH"])
             {
                 self.metaph_add('H');
                 self.advance_counter(2, 1);
@@ -3976,7 +4053,7 @@ impl Metaphone3 {
             // combining forms, e.g. 'hollowhearted', 'rawhide'
             if self.string_at(
                 2,
-                &[
+                pats![
                     "IDE", "ARD", "EAD", "AWK", "ERD", "OOK", "AND", "OLE", "OOD", "EART", "OUSE",
                     "OUND", "AMMER",
                 ],
@@ -4002,9 +4079,9 @@ impl Metaphone3 {
     fn encode_eastern_european_w(&mut self) -> bool {
         // Arnow should match Arnoff
         if (self.idx == self.last_idx && self.is_vowel_at(-1))
-            || self.string_at(-1, &["EWSKI", "EWSKY", "OWSKI", "OWSKY"])
-            || self.string_at_end(0, &["WIAK", "WICKI", "WACKI"])
-            || self.string_start(&["SCH"])
+            || self.string_at(-1, pats!["EWSKI", "EWSKY", "OWSKI", "OWSKY"])
+            || self.string_at_end(0, pats!["WIAK", "WICKI", "WACKI"])
+            || self.string_start(pats!["SCH"])
         {
             self.metaph_add_exact_approx_alt("", "V", "", "F");
             return true;
@@ -4013,7 +4090,7 @@ impl Metaphone3 {
     }
 
     fn germanic_or_slavic_name_beginning_with_w(&self) -> bool {
-        self.string_start(&[
+        self.string_start(pats![
             "WEE",
             "WIX",
             "WAX",
@@ -4351,14 +4428,14 @@ impl Metaphone3 {
 
         // eat redundant 'X' or other redundant cases
         // e.g. "excite", "exceed"
-        if self.string_at(1, &["X", "Z", "S", "CI", "CE"]) {
+        if self.string_at(1, pats!["X", "Z", "S", "CI", "CE"]) {
             self.idx += 1;
         }
     }
 
     fn encode_initial_x(&mut self) -> bool {
         // current chinese pinyin spelling
-        if self.string_start(&["XU", "XIA", "XIO", "XIE"]) {
+        if self.string_start(pats!["XU", "XIA", "XIO", "XIE"]) {
             self.metaph_add('X');
             return true;
         }
@@ -4373,7 +4450,7 @@ impl Metaphone3 {
 
     // 'xylophone', xylem', 'xanthoma', 'xeno-'
     fn encode_greek_x(&mut self) -> bool {
-        if self.string_at(1, &["YLO", "YLE", "ENO", "ANTH"]) {
+        if self.string_at(1, pats!["YLO", "YLE", "ENO", "ANTH"]) {
             self.metaph_add('S');
             return true;
         }
@@ -4382,12 +4459,12 @@ impl Metaphone3 {
 
     //Encode special cases, "LUXUR-", "Texeira"
     fn encode_x_special_cases(&mut self) -> bool {
-        if self.string_at(-2, &["LUXUR"]) {
+        if self.string_at(-2, pats!["LUXUR"]) {
             self.metaph_add_exact_approx_str("GJ", "KJ");
             return true;
         }
 
-        if self.string_start(&["TEXEIRA", "TEIXEIRA"]) {
+        if self.string_start(pats!["TEXEIRA", "TEIXEIRA"]) {
             self.metaph_add('X');
             return true;
         }
@@ -4397,7 +4474,7 @@ impl Metaphone3 {
     //Encode special case where americans know the proper mexican indian
     //pronounciation of this name
     fn encode_x_to_h(&mut self) -> bool {
-        if self.string_at(-2, &["OAXACA"]) || self.string_at(-3, &["QUIXOTE"]) {
+        if self.string_at(-2, pats!["OAXACA"]) || self.string_at(-3, pats!["QUIXOTE"]) {
             self.metaph_add('H');
             return true;
         }
@@ -4406,7 +4483,7 @@ impl Metaphone3 {
 
     fn encode_x_vowel(&mut self) -> bool {
         // e.g. "sexual", "connexion" (british), "noxious"
-        if self.string_at(1, &["UAL", "ION", "IOU"]) {
+        if self.string_at(1, pats!["UAL", "ION", "IOU"]) {
             self.metaph_add_str("KX", "KS");
             self.advance_counter(2, 0);
             return true;
@@ -4416,8 +4493,8 @@ impl Metaphone3 {
 
     fn encode_french_x_final(&mut self) -> bool {
         if !(self.idx == self.last_idx
-            && (self.string_at(-3, &["IAU", "EAU", "IEU"])
-                || self.string_at(-2, &["AI", "AU", "OU", "OI", "EU"])))
+            && (self.string_at(-3, pats!["IAU", "EAU", "IEU"])
+                || self.string_at(-2, pats!["AI", "AU", "OU", "OI", "EU"])))
         {
             self.metaph_add_str("KS", "KS");
             //no return true?
@@ -4448,8 +4525,8 @@ impl Metaphone3 {
     fn encode_zz(&mut self) -> bool {
         // "abruzzi", 'pizza'
         if self.char_next_is('Z')
-            && (self.string_at_end(2, &["I", "O", "A"])
-                || self.string_at(-2, &["MOZZARELL", "PIZZICATO", "PUZZONLAN"]))
+            && (self.string_at_end(2, pats!["I", "O", "A"])
+                || self.string_at(-2, pats!["MOZZARELL", "PIZZICATO", "PUZZONLAN"]))
         {
             self.metaph_add_str("TS", "S");
             self.idx += 1;
@@ -4459,13 +4536,13 @@ impl Metaphone3 {
     }
 
     fn encode_zu_zier_zs(&mut self) -> bool {
-        if (self.idx == 1 && self.string_at(-1, &["AZUR"]))
-            || (self.string_at(0, &["ZIER"]) && !self.string_at(-2, &["VIZIER"]))
-            || self.string_at(0, &["ZSA"])
+        if (self.idx == 1 && self.string_at(-1, pats!["AZUR"]))
+            || (self.string_at(0, pats!["ZIER"]) && !self.string_at(-2, pats!["VIZIER"]))
+            || self.string_at(0, pats!["ZSA"])
         {
             self.metaph_add_alt('J', 'S');
 
-            if self.string_at(0, &["ZSA"]) {
+            if self.string_at(0, pats!["ZSA"]) {
                 self.idx += 1;
             }
             return true;
@@ -4476,7 +4553,7 @@ impl Metaphone3 {
     //Encode cases where americans recognize "-EZ" as part of a french word where Z
     //not pronounced
     fn encode_french_ez(&mut self) -> bool {
-        if (self.idx == 3 && self.string_at(-3, &["CHEZ"])) || self.string_at(-5, &["RENDEZ"]) {
+        if (self.idx == 3 && self.string_at(-3, pats!["CHEZ"])) || self.string_at(-5, pats!["RENDEZ"]) {
             return true;
         }
 
@@ -4485,15 +4562,15 @@ impl Metaphone3 {
 
     //Encode cases where "-Z-" is in a german word where Z => TS in german
     fn encode_german_z(&mut self) -> bool {
-        if self.string_exact(&["NAZI"])
-            || self.string_at(-2, &["NAZIFY", "MOZART"])
-            || self.string_at(-3, &["HOLZ", "HERZ", "MERZ", "FITZ", "HERZOG"])
-            || (self.string_at(-3, &["GANZ"]) && !self.is_vowel_at(1))
-            || self.string_at(-4, &["STOLZ", "PRINZ", "VENEZIA"])
+        if self.string_exact(pats!["NAZI"])
+            || self.string_at(-2, pats!["NAZIFY", "MOZART"])
+            || self.string_at(-3, pats!["HOLZ", "HERZ", "MERZ", "FITZ", "HERZOG"])
+            || (self.string_at(-3, pats!["GANZ"]) && !self.is_vowel_at(1))
+            || self.string_at(-4, pats!["STOLZ", "PRINZ", "VENEZIA"])
             || // german words containing with "sch" but not schlimazel, schmooze
-            (self.string_contains("SCH") && !self.string_end(&["IZE", "OZE", "ZEL"]))
-            || (self.idx > 0 && self.string_at(0, &["ZEIT"]))
-            || self.string_at(-3, &["WEIZ"])
+            (self.string_contains("SCH") && !self.string_end(pats!["IZE", "OZE", "ZEL"]))
+            || (self.idx > 0 && self.string_at(0, pats!["ZEIT"]))
+            || self.string_at(-3, pats!["WEIZ"])
         {
             if self.idx > 0 && self.char_at(-1, 'T') {
                 self.metaph_add('S');
@@ -4537,15 +4614,15 @@ impl Metaphone3 {
             }
         }
 
-        if !(!self.is_vowel_at(-2) && self.string_at(-1, &["LEWA", "LEWO", "LEWI"])) {
+        if !(!self.is_vowel_at(-2) && self.string_at(-1, pats!["LEWA", "LEWO", "LEWI"])) {
             self.idx = self.skip_vowels(self.idx + 1);
         }
     }
 
     fn encode_skip_silent_ue(&mut self) -> bool {
         // always silent except for cases listed below
-        if (self.string_at(-1, &["QUE", "GUE"])
-            && !self.string_start(&[
+        if (self.string_at(-1, pats!["QUE", "GUE"])
+            && !self.string_start(pats![
                 "RISQUE",
                 "PIROGUE",
                 "ENRIQUE",
@@ -4554,9 +4631,9 @@ impl Metaphone3 {
                 "APPLIQUE",
                 "COMMUNIQUE",
             ])
-            && !self.string_at(-3, &["ARGUE", "SEGUE"]))
+            && !self.string_at(-3, pats!["ARGUE", "SEGUE"]))
             && self.idx > 1
-            && ((self.idx + 1 == self.last_idx) || self.string_start(&["JACQUES"]))
+            && ((self.idx + 1 == self.last_idx) || self.string_start(pats!["JACQUES"]))
         {
             self.idx = self.skip_vowels(self.idx);
             return true;
@@ -4570,15 +4647,15 @@ impl Metaphone3 {
     fn encode_e_pronounced(&mut self) {
         // special cases with two pronunciations
         // 'agape' 'lame' 'resume'
-        if self.string_exact(&["LAME", "SAKE", "PATE", "AGAPE"])
-            || (self.string_start(&["RESUME"]) && self.idx == 5)
+        if self.string_exact(pats!["LAME", "SAKE", "PATE", "AGAPE"])
+            || (self.string_start(pats!["RESUME"]) && self.idx == 5)
         {
             self.metaph_add_alt('\0', 'A');
             return;
         }
 
         // special case "inge" => 'INGA', 'INJ'
-        if self.string_exact(&["INGE"]) {
+        if self.string_exact(pats!["INGE"]) {
             self.metaph_add_alt('A', '\0');
             return;
         }
@@ -4586,7 +4663,7 @@ impl Metaphone3 {
         // special cases with two pronunciations
         // special handling due to the difference in
         // the pronunciation of the '-D'
-        if self.idx == 5 && self.string_start(&["BLESSED", "LEARNED"]) {
+        if self.idx == 5 && self.string_start(pats!["BLESSED", "LEARNED"]) {
             self.metaph_add_exact_approx_alt("D", "AD", "T", "AT");
             self.idx += 1;
             return;
@@ -4606,9 +4683,9 @@ impl Metaphone3 {
     fn encode_o_silent(&mut self) -> bool {
         // if "iron" at beginning or end of word and not "irony"
         if self.char_at(0, 'O')
-            && self.string_at(-2, &["IRON"])
-            && (self.string_start(&["IRON"]) || self.string_at_end(-2, &["IRON"]))
-            && !self.string_at(-2, &["IRONIC"])
+            && self.string_at(-2, pats!["IRON"])
+            && (self.string_start(pats!["IRON"]) || self.string_at_end(-2, pats!["IRON"]))
+            && !self.string_at(-2, pats!["IRONIC"])
         {
             return true;
         }
@@ -4626,15 +4703,15 @@ impl Metaphone3 {
             // also silent if before plural 's'
             // or past tense or participle 'd', e.g.
             // 'grapes' and 'banished' => PNXT
-            (self.idx > 1 && self.idx + 1 == self.last_idx && self.string_at(1, &["S", "D"]) &&
+            (self.idx > 1 && self.idx + 1 == self.last_idx && self.string_at(1, pats!["S", "D"]) &&
                 // and not e.g. "nested", "rises", or "pieces" => RASAS
-                !(self.string_at(-1, &["TED", "SES", "CES"]) ||
-                    self.string_start(&["ABED", "IMED", "JARED", "AHMED", "HAMED", "JAVED",
+                !(self.string_at(-1, pats!["TED", "SES", "CES"]) ||
+                    self.string_start(pats!["ABED", "IMED", "JARED", "AHMED", "HAMED", "JAVED",
                         "NORRED", "MEDVED", "MERCED", "ALLRED", "KHALED", "RASHED", "MASJED",
                         "MOHAMED", "MOHAMMED", "MUHAMMED", "MOUHAMED", "ANTIPODES", "ANOPHELES"]))) ||
             // e.g.  'wholeness', 'boneless', 'barely'
-            self.string_at_end(1, &["NESS", "LESS"]) ||
-            (self.string_at_end(1, &["LY"]) && !self.string_start(&["CICELY"]))
+            self.string_at_end(1, pats!["NESS", "LESS"]) ||
+            (self.string_at_end(1, pats!["LY"]) && !self.string_start(pats!["CICELY"]))
         {
             return true;
         }
@@ -4653,16 +4730,16 @@ impl Metaphone3 {
     // for all their fine contributions!
     fn encode_e_pronounced_at_end(&mut self) -> bool {
         if self.idx == self.last_idx
-            && (self.string_at(-6, &["STROPHE"]) ||
+            && (self.string_at(-6, pats!["STROPHE"]) ||
                 // if a vowel is before the 'E', vowel eater will have eaten it.
                 //otherwise, consonant + 'E' will need 'E' pronounced
-                self.in_buf.len() == 2 ||
-                (self.in_buf.len() == 3 && !self.is_vowel_at(-(self.idx as isize))) ||
+                self.length == 2 ||
+                (self.length == 3 && !self.is_vowel_at(-(self.idx as isize))) ||
                 // these german name endings can be relied on to have the 'e' pronounced
-                (self.string_at_end(-2, &["BKE", "DKE", "FKE", "KKE", "LKE", "NKE", "MKE", "PKE", "TKE", "VKE", "ZKE"]) &&
-                    !self.string_start(&["FINKE", "FUNKE", "FRANKE"])) ||
-                self.string_at_end(-4, &["SCHKE"]) ||
-                self.string_exact(&["ACME", "NIKE", "CAFE", "RENE", "LUPE", "JOSE", "ESME",
+                (self.string_at_end(-2, pats!["BKE", "DKE", "FKE", "KKE", "LKE", "NKE", "MKE", "PKE", "TKE", "VKE", "ZKE"]) &&
+                    !self.string_start(pats!["FINKE", "FUNKE", "FRANKE"])) ||
+                self.string_at_end(-4, pats!["SCHKE"]) ||
+                self.string_exact(pats!["ACME", "NIKE", "CAFE", "RENE", "LUPE", "JOSE", "ESME",
                     "LETHE", "CADRE", "TILDE", "SIGNE", "POSSE", "LATTE", "ANIME", "DOLCE", "CROCE",
                     "ADOBE", "OUTRE", "JESSE", "JAIME", "JAFFE", "BENGE", "RUNGE",
                     "CHILE", "DESME", "CONDE", "URIBE", "LIBRE", "ANDRE",
@@ -4686,18 +4763,18 @@ impl Metaphone3 {
 
     fn encode_silent_internal_e(&mut self) -> bool {
         // 'olesen' but not 'olen'	RAKE BLAKE
-        if (self.string_start(&["OLE"]) && self.encode_e_suffix(3))
-            || (self.string_start(&[
+        if (self.string_start(pats!["OLE"]) && self.encode_e_suffix(3))
+            || (self.string_start(pats![
                 "BARE", "FIRE", "FORE", "GATE", "HAGE", "HAVE", "HAZE", "HOLE", "CAPE", "HUSE",
                 "LACE", "LINE", "LIVE", "LOVE", "MORE", "MOSE", "MORE", "NICE", "RAKE", "ROBE",
                 "ROSE", "SISE", "SIZE", "WARE", "WAKE", "WISE", "WINE",
             ]) && self.encode_e_suffix(4))
-            || (self.string_start(&[
+            || (self.string_start(pats![
                 "BLAKE", "BRAKE", "BRINE", "CARLE", "CLEVE", "DUNNE", "HEDGE", "HOUSE", "JEFFE",
                 "LUNCE", "STOKE", "STONE", "THORE", "WEDGE", "WHITE",
             ]) && self.encode_e_suffix(5))
-            || (self.string_start(&["BRIDGE", "CHEESE"]) && self.encode_e_suffix(6))
-            || (self.string_at(-5, &["CHARLES"]))
+            || (self.string_start(pats!["BRIDGE", "CHEESE"]) && self.encode_e_suffix(6))
+            || (self.string_at(-5, pats!["CHARLES"]))
         {
             return true;
         }
@@ -4709,10 +4786,10 @@ impl Metaphone3 {
         //E_Silent_Suffix && !E_Pronouncing_Suffix
 
         if self.idx == at - 1
-            && self.in_buf.len() > at + 1
+            && self.length > at + 1
             && (self.is_vowel_at(-((self.idx as isize) - (at as isize) - 1))
-                || (self.string_at(-((self.idx as isize) - (at as isize)), &["ST", "SL"])
-                    && self.in_buf.len() > at + 2))
+                || (self.string_at(-((self.idx as isize) - (at as isize)), pats!["ST", "SL"])
+                    && self.length > at + 2))
         {
             // now filter endings that will cause the 'e' to be pronounced
 
@@ -4723,7 +4800,7 @@ impl Metaphone3 {
             // e.g. 'bridget'
             if self.string_at_end(
                 -((self.idx as isize) - (at as isize)),
-                &[
+                pats![
                     "T", "R", "TA", "TT", "NA", "NO", "NE", "RS", "RE", "LA", "AU", "RO", "RA",
                     "TTE", "LIA", "NOW", "ROS", "RAS", "WOOD", "WATER", "WORTH",
                 ],
@@ -4744,8 +4821,8 @@ impl Metaphone3 {
     fn encode_e_pronounced_exceptions(&mut self) -> bool {
         // greek names e.g. "herakles" or hispanic names e.g. "robles", where 'e' is pronounced, other exceptions
         if (self.idx + 1 == self.last_idx
-            && (self.string_at_end(-3, &["OCLES", "ACLES", "AKLES"])
-                || self.string_start(&[
+            && (self.string_at_end(-3, pats!["OCLES", "ACLES", "AKLES"])
+                || self.string_start(pats![
                     "INES",
                     "LOPES",
                     "ESTES",
@@ -4834,10 +4911,10 @@ impl Metaphone3 {
                     "CARRIZALES",
                     "MAGALLANES",
                 ])))
-            || self.string_at(-2, &["FRED", "DGES", "DRED", "GNES"])
-            || self.string_at(-5, &["PROBLEM", "RESPLEN"])
-            || self.string_at(-4, &["REPLEN"])
-            || self.string_at(-3, &["SPLE"])
+            || self.string_at(-2, pats!["FRED", "DGES", "DRED", "GNES"])
+            || self.string_at(-5, pats!["PROBLEM", "RESPLEN"])
+            || self.string_at(-4, pats!["REPLEN"])
+            || self.string_at(-3, pats!["SPLE"])
         {
             return true;
         }
@@ -4895,29 +4972,22 @@ impl Metaphone3 {
 
     /// Returns true if one of the given substrings is located at the
     /// relative offset (relative to current idx) given
-    fn string_at(&self, offset: isize, vals: &[&str]) -> bool {
+    fn string_at(&self, offset: isize, vals: &[Pat]) -> bool {
         let start = self.idx as isize + offset;
 
         // Basic bounds check
         if start < 0 || start >= self.length as isize {
             return false;
         }
-
-        // Check if shortest val would overrun
-        if vals.is_empty() || start as usize + vals[0].len() > self.length {
-            return false;
-        }
-
         let start = start as usize;
+        let here = self.eight_at(start);
 
-        for &val in vals {
-            // Bounds check for this value
-            if start + val.len() > self.length {
+        for val in vals {
+            // The values go from the shortest: one that would overrun ends the search.
+            if start + val.text.len() > self.length {
                 return false;
             }
-
-            // Compare directly against the input buffer without allocating.
-            if Self::buf_starts_with(&self.in_buf[start..], val) {
+            if val.is_at(here) && val.rest_is_at(&self.in_buf[start..]) {
                 return true;
             }
         }
@@ -4925,8 +4995,17 @@ impl Metaphone3 {
         false
     }
 
+    /// The eight bytes of the word from `start` on as one number, the first of them lowest;
+    /// the word is followed by as many bytes of padding (see `encode`).
+    #[inline]
+    fn eight_at(&self, start: usize) -> u64 {
+        self.in_buf[start..]
+            .first_chunk()
+            .map_or(0, |bytes| u64::from_le_bytes(*bytes))
+    }
+
     /// Returns true if we're at the start of the string and it starts with one of the given vals
-    fn string_at_start(&self, offset: isize, vals: &[&str]) -> bool {
+    fn string_at_start(&self, offset: isize, vals: &[Pat]) -> bool {
         if offset != -(self.idx as isize) {
             return false;
         }
@@ -4935,21 +5014,22 @@ impl Metaphone3 {
 
     /// Returns true if one of the given substrings is located at the relative offset
     /// and uses all the remaining letters of the input
-    fn string_at_end(&self, offset: isize, vals: &[&str]) -> bool {
+    fn string_at_end(&self, offset: isize, vals: &[Pat]) -> bool {
         let start = self.idx as isize + offset;
 
         if start < 0 || start >= self.length as isize {
             return false;
         }
-
-        if vals.is_empty() || start as usize + vals[0].len() > self.length {
-            return false;
-        }
-
         let start = start as usize;
 
-        for &val in vals {
-            if Self::buf_eq_str(&self.in_buf[start..], val) {
+        if vals.is_empty() || start + vals[0].text.len() > self.length {
+            return false;
+        }
+        let here = self.eight_at(start);
+        let left = self.length - start;
+
+        for val in vals {
+            if val.text.len() == left && val.is_at(here) && val.rest_is_at(&self.in_buf[start..]) {
                 return true;
             }
         }
@@ -4958,20 +5038,21 @@ impl Metaphone3 {
     }
 
     /// Check if entire string starts with one of the given values
-    fn string_start(&self, vals: &[&str]) -> bool {
+    fn string_start(&self, vals: &[Pat]) -> bool {
         self.string_at(-(self.idx as isize), vals)
     }
 
     /// Check if entire string ends with one of the given values (regardless of current position)
-    fn string_end(&self, vals: &[&str]) -> bool {
-        for &val in vals {
+    fn string_end(&self, vals: &[Pat]) -> bool {
+        for val in vals {
+            let val = val.text;
             let val_len = val.len();
             if val_len > self.length {
                 return false;
             }
 
             let start = self.length - val_len;
-            if Self::buf_eq_str(&self.in_buf[start..], val) {
+            if Self::buf_eq_str(&self.in_buf[start..self.length], val) {
                 return true;
             }
         }
@@ -4979,13 +5060,14 @@ impl Metaphone3 {
     }
 
     /// Check if entire string exactly matches one of the given values
-    fn string_exact(&self, vals: &[&str]) -> bool {
-        for &val in vals {
+    fn string_exact(&self, vals: &[Pat]) -> bool {
+        for val in vals {
+            let val = val.text;
             if val.len() != self.length {
                 continue;
             }
 
-            if Self::buf_eq_str(&self.in_buf, val) {
+            if Self::buf_eq_str(&self.in_buf[..self.length], val) {
                 return true;
             }
         }
@@ -5022,8 +5104,7 @@ impl Metaphone3 {
         // Add to primary buffer if not null (don't duplicate A's)
         if prim != '\0'
             && !(prim == 'A'
-                && !self.prim_buf.is_empty()
-                && self.prim_buf[self.prim_buf.len() - 1] == b'A')
+                && self.prim_buf.last == b'A')
         {
             self.prim_buf.push(prim as u8);
         }
@@ -5031,8 +5112,7 @@ impl Metaphone3 {
         // Add to secondary buffer if not null (don't duplicate A's)
         if second != '\0'
             && !(second == 'A'
-                && !self.second_buf.is_empty()
-                && self.second_buf[self.second_buf.len() - 1] == b'A')
+                && self.second_buf.last == b'A')
         {
             self.second_buf.push(second as u8);
         }
@@ -5042,19 +5122,21 @@ impl Metaphone3 {
     fn metaph_add_str(&mut self, prim: &str, second: &str) {
         // Add primary string (don't duplicate A's)
         if !(prim == "A"
-            && !self.prim_buf.is_empty()
-            && self.prim_buf[self.prim_buf.len() - 1] == b'A')
+            && self.prim_buf.last == b'A')
         {
-            self.prim_buf.extend_from_slice(prim.as_bytes());
+            for &b in prim.as_bytes() {
+                self.prim_buf.push(b);
+            }
         }
 
         // Add secondary string (don't duplicate A's)
         if !second.is_empty()
             && !(second == "A"
-                && !self.second_buf.is_empty()
-                && self.second_buf[self.second_buf.len() - 1] == b'A')
+                && self.second_buf.last == b'A')
         {
-            self.second_buf.extend_from_slice(second.as_bytes());
+            for &b in second.as_bytes() {
+                self.second_buf.push(b);
+            }
         }
     }
 
@@ -5099,9 +5181,9 @@ impl Metaphone3 {
 
             // Check for Polish/Slavic endings: each of them has its W here.
             if c == b'W'
-                && (self.string_at(off, &["WICZ", "WITZ", "WIAK"])
-                    || self.string_at(off - 1, &["EWSKI", "EWSKY", "OWSKI", "OWSKY"])
-                    || self.string_at_end(off, &["WICKI", "WACKI"]))
+                && (self.string_at(off, pats!["WICZ", "WITZ", "WIAK"])
+                    || self.string_at(off - 1, pats!["EWSKI", "EWSKY", "OWSKI", "OWSKY"])
+                    || self.string_at_end(off, pats!["WICKI", "WACKI"]))
             {
                 break;
             }
@@ -5117,7 +5199,7 @@ impl Metaphone3 {
                 let off2 = pos as isize - self.idx as isize;
                 if !self.string_at(
                     off2,
-                    &[
+                    pats![
                         "HOP", "HIDE", "HARD", "HEAD", "HAWK", "HERD", "HOOK", "HAND", "HOLE",
                         "HEART", "HOUSE", "HOUND", "HAMMER",
                     ],
@@ -5156,19 +5238,19 @@ impl Metaphone3 {
             return true;
         }
 
-        self.string_start(&["SCH", "SW"])
+        self.string_start(pats!["SCH", "SW"])
     }
 
     /// Check if the input word is the root itself or a common inflection of the root
     fn root_or_inflections(&self, root: &str) -> bool {
-        Self::root_or_inflections_slice(&self.in_buf, root)
+        Self::root_or_inflections_slice(&self.in_buf[..self.length], root)
     }
 
     fn root_or_inflections_from(&self, from: usize, root: &str) -> bool {
-        if from >= self.in_buf.len() {
+        if from >= self.length {
             return false;
         }
-        Self::root_or_inflections_slice(&self.in_buf[from..], root)
+        Self::root_or_inflections_slice(&self.in_buf[from..self.length], root)
     }
 
     fn root_or_inflections_slice(in_word: &[u8], root: &str) -> bool {
