@@ -146,7 +146,7 @@ impl Pats {
         let (mut firsts, mut lasts, mut at) = (0u64, 0u64, 0);
         while at < vals.len() {
             let bytes = vals[at].text.as_bytes();
-            assert!(!bytes.is_empty());
+            // (An empty value fails here, as the lists are made: it has no first byte.)
             firsts |= letter_bit(bytes[0]);
             lasts |= letter_bit(bytes[bytes.len() - 1]);
             at += 1;
@@ -2995,9 +2995,8 @@ impl Metaphone3 {
             return;
         }
 
-        let may_be_silent = self.idx == self.last_idx
-            || matches!(n, b'B' | b'S' | b'C')
-            || self.previous() == b'U';
+        let may_be_silent =
+            self.idx == self.last_idx || matches!(n, b'B' | b'S' | b'C') || self.previous() == b'U';
         if !(may_be_silent && self.test_silent_r()) && !self.encode_vowel_re_transposition() {
             self.metaph_add('R');
         }
@@ -5032,7 +5031,7 @@ impl Metaphone3 {
 
     /// Returns true if one of the given substrings is located at the
     /// relative offset (relative to current idx) given
-    #[inline(always)]
+    #[inline]
     fn string_at(&self, offset: isize, vals: &Pats) -> bool {
         let start = self.idx as isize + offset;
 
@@ -5094,7 +5093,7 @@ impl Metaphone3 {
 
     /// Returns true if one of the given substrings is located at the relative offset
     /// and uses all the remaining letters of the input
-    #[inline(always)]
+    #[inline]
     fn string_at_end(&self, offset: isize, vals: &Pats) -> bool {
         let start = self.idx as isize + offset;
 
@@ -5121,13 +5120,13 @@ impl Metaphone3 {
     }
 
     /// Check if entire string starts with one of the given values
-    #[inline(always)]
+    #[inline]
     fn string_start(&self, vals: &Pats) -> bool {
         self.string_at(-(self.idx as isize), vals)
     }
 
     /// Check if entire string ends with one of the given values (regardless of current position)
-    #[inline(always)]
+    #[inline]
     fn string_end(&self, vals: &Pats) -> bool {
         if !vals.may_end_with(self.in_buf[self.last_idx]) {
             return false;
@@ -5148,10 +5147,9 @@ impl Metaphone3 {
     }
 
     /// Check if entire string exactly matches one of the given values
-    #[inline(always)]
+    #[inline]
     fn string_exact(&self, vals: &Pats) -> bool {
-        if !vals.may_start_with(self.in_buf[0]) || !vals.may_end_with(self.in_buf[self.last_idx])
-        {
+        if !vals.may_start_with(self.in_buf[0]) || !vals.may_end_with(self.in_buf[self.last_idx]) {
             return false;
         }
         for val in vals.vals {
