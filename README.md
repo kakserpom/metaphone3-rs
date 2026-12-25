@@ -158,23 +158,33 @@ fn phonetic_match(encoder: &mut Metaphone3, word1: &str, word2: &str) -> bool {
 
 ## Performance
 
-The encoder is optimized to run allocation-free on the hot path: candidate
-comparisons match directly against the input buffer (no per-comparison heap
-allocation), the input buffer's capacity is reused across `encode()` calls, and
-the ≤8-character output keys stay inline via `smartstring` instead of touching
-the heap.
+The encoder runs allocation-free on the hot path and does as little work per
+letter as the rules allow:
+
+- the word is upper-cased once into a byte buffer whose capacity is reused
+  across `encode()` calls;
+- every pattern list of the rules is compiled into a table with masks of its
+  first and last letters, so a position that cannot match is rejected without
+  a comparison, and the rest are compared as machine words;
+- each rule is tried only when the neighbouring letters make it possible;
+- the ≤8-character output keys are built in fixed-size buffers and returned
+  inline via `smartstring`, without touching the heap.
 
 Benchmarked on the bundled US surname corpus (~88k words), single-threaded,
 reusing one encoder:
 
 | Version | Throughput | Latency |
 |---------|------------|---------|
-| **v0.1.1** | ~2.8 M words/s | ~357 ns/word |
+| **v0.2.1** | ~11 M words/s | ~88 ns/word |
+| v0.2.0 | ~4.6 M words/s | ~217 ns/word |
+| v0.1.1 | ~2.8 M words/s | ~357 ns/word |
 | v0.1.0 | ~0.35 M words/s | ~2893 ns/word |
 
-That's roughly an **8× speedup** with byte-identical output. Numbers are from an
-Apple Silicon laptop (`--release`, LTO enabled); your results will vary with
-hardware and input distribution.
+v0.2.1 is roughly **2.5× faster** than v0.2.0 with byte-identical output: the
+two versions were compared on 8.3 million words (the bundled corpora, random
+strings, mutated words and words built from every pattern of the rules) in all
+four encoding modes. Numbers are from an Apple Silicon laptop (`--release`,
+LTO enabled); your results will vary with hardware and input distribution.
 
 Reproduce with the included benchmark:
 
